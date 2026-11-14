@@ -62,6 +62,15 @@ async function main() {
   console.log('  ->', (r3.content as any)[0].text);
   console.log();
 
+  // CASO 4: get_audit_trail → demo key: mensaje de self-host / admin key: entradas reales
+  console.log('Caso 4: get_audit_trail (demo: mensaje self-host / admin: entradas reales)');
+  const r4 = await client.callTool({
+    name: 'get_audit_trail',
+    arguments: { limit: 5 },
+  });
+  console.log('  ->', (r4.content as any)[0].text);
+  console.log();
+
   // CASO NEGATIVO 1: sensitivity_level inválido → debería dar error, NO aprobar
   console.log('Negativo 1: sensitivity_level inválido (esperado: ERROR)');
   try {
