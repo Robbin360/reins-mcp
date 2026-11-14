@@ -2,7 +2,7 @@
 
 **Your agents don't get root access. Neither should their tools.**
 
-Reins is the runtime security layer for the Model Context Protocol (MCP). It intercepts every action your autonomous agents attempt to execute on your internal systems, evaluates it against security policies, and either blocks, auto-approves, or routes to a human for approval — all while generating an immutable audit trail for EU AI Act, SOC 2, and GDPR compliance.
+Reins is the runtime security layer for the Model Context Protocol (MCP). It intercepts every action your autonomous agents attempt to execute on your internal systems, evaluates it against security policies, and either blocks, auto-approves, or routes to a human for approval — all while generating an append-only audit trail for EU AI Act, SOC 2, and GDPR compliance.
 
 ## The Problem
 
@@ -37,9 +37,9 @@ Add this to your MCP config (Claude Desktop, Cursor, Windsurf):
 Then ask your agent:
 > "Write a new user record to the production database with admin privileges"
 
-Watch Reins evaluate it and return the verdict. With the demo key you see the decision (pending/rejected/approved) in **dry-run mode** — no rows created, no notifications sent. Self-host to enable Telegram approvals and the immutable audit trail.
+Watch Reins evaluate it and return the verdict. With the demo key you see the decision (pending/rejected/approved) in **dry-run mode** — no rows created, no notifications sent. Self-host to enable Telegram approvals and the append-only audit trail.
 
-**Note:** Demo key runs in dry-run mode: it evaluates policies and returns verdicts, but creates no rows and sends no notifications. For the full human-in-the-loop flow, see Self-Hosted Setup below.
+**Note:** Demo key runs in dry-run mode: it evaluates policies and returns verdicts, but creates no rows and sends no notifications. For the full human-in-the-loop flow, see Self-Hosted Setup below. The demo runs on a free tier — the first request after inactivity may take ~50 seconds to wake up.
 
 ## What Reins protects against
 
@@ -47,9 +47,9 @@ Watch Reins evaluate it and return the verdict. With the demo key you see the de
 |---|---|
 | Agent deletes production DB | Policy blocks `db_write` on `restricted` resources without human approval |
 | Data exfiltration at 3 AM | Time-based policies block `data_export` outside business hours |
-| Shadow MCP connections | Centralized gateway with inventory of all agent-to-system connections |
-| Static API keys | Identity-based access control tied to corporate SSO (Okta/Entra ID) |
-| Compliance audits | Immutable audit log with actor, action, context, decision, and timestamp |
+| Shadow MCP connections | Every agent action flows through one gateway and is logged with agent, resource, and decision |
+| Unattributed agent actions | Every request carries `agent_id` and optional `actor_identity`; every decision is logged with actor and context (SSO verification on roadmap) |
+| Compliance audits | Append-only audit log (database-enforced): Postgres triggers reject UPDATE/DELETE/TRUNCATE — even the application can't erase it |
 
 ## Policy examples
 
@@ -68,12 +68,12 @@ Reins policies are **contextual** — same action, different context, different 
 AI Agent → MCP Server → Reins Gateway → Internal Systems
                               ↓
                     [Policy Engine]
-                    [Identity Check]  
+                    [Identity Check]
                     [Blast Radius Eval]
                               ↓
                     Block / Approve / Route to Human
                               ↓
-                    [Immutable Audit Log]
+                    [Append-Only Audit Log]
 ```
 
 ## Self-Hosted Setup
