@@ -17,7 +17,12 @@ EU AI Act fines reach 7% of global revenue. SOC 2 auditors demand agent-level tr
 
 ## Try it in 30 seconds
 
-Add this to your MCP config (Claude Desktop, Cursor, Windsurf):
+**Option A — remote, no install.** Add Reins as a remote MCP connector in your client (Claude, Cursor, Windsurf):
+
+- **URL:** `https://reins-api.onrender.com/mcp`
+- **Header:** `Authorization: Bearer reins_demo_public_2026`
+
+**Option B — local stdio server.** Add this to your MCP config:
 
 ```json
 {
@@ -37,9 +42,22 @@ Add this to your MCP config (Claude Desktop, Cursor, Windsurf):
 Then ask your agent:
 > "Write a new user record to the production database with admin privileges"
 
-Watch Reins evaluate it and return the verdict. With the demo key you see the decision (pending/rejected/approved) in **dry-run mode** — no rows created, no notifications sent. Self-host to enable Telegram approvals and the append-only audit trail.
+Watch Reins evaluate it and return the verdict. With the demo key you see the decision (pending/rejected/approved) in **dry-run mode** — no rows created, no notifications sent.
 
-**Note:** Demo key runs in dry-run mode: it evaluates policies and returns verdicts, but creates no rows and sends no notifications. For the full human-in-the-loop flow, see Self-Hosted Setup below. The demo runs on a free tier — the first request after inactivity may take ~50 seconds to wake up.
+**Note:** The demo key is dry-run only. For real enforcement with your own policies, use a hosted tenant key (below) or self-host. The demo runs on a free tier — the first request after inactivity may take ~50 seconds to wake up.
+
+## Hosted multi-tenant (your policies, your audit, no infra)
+
+Live today: each organization gets its own API key, its own policies, and its own isolated, append-only audit trail. The key **is** the identity (only its SHA-256 hash is stored). Tenants cannot see, approve, or audit each other's actions.
+
+1. Get a tenant key (provisioned for early users — open an issue or contact the maintainer).
+2. Connect with `Authorization: Bearer <your tenant key>` (remote URL or stdio).
+3. Set your own policies with `add_policy`, e.g. block all production reads:
+   ```json
+   { "name": "Block prod reads", "action_type": "db_read", "environment": "production", "hard_block": true, "priority": 1 }
+   ```
+4. Your agent calls `request_action`. High-risk actions return `pending`; you approve or reject **in the chat** with `approve_action` / `reject_action`. No Telegram, no terminal.
+5. Every decision lands in your org's append-only audit trail (`get_audit_trail`).
 
 ## What Reins protects against
 
@@ -49,6 +67,7 @@ Watch Reins evaluate it and return the verdict. With the demo key you see the de
 | Data exfiltration at 3 AM | Time-based policies block `data_export` outside business hours |
 | Shadow MCP connections | Every agent action flows through one gateway and is logged with agent, resource, and decision |
 | Unattributed agent actions | Every request carries `agent_id` and optional `actor_identity`; every decision is logged with actor and context (SSO verification on roadmap) |
+| Cross-tenant access | Every query is scoped to the key's organization; cross-tenant approve/read is denied |
 | Compliance audits | Append-only audit log (database-enforced): Postgres triggers reject UPDATE/DELETE/TRUNCATE — even the application can't erase it |
 
 ## Policy examples
@@ -62,19 +81,39 @@ Reins policies are **contextual** — same action, different context, different 
 | `data_export` | `customer_pii` | production | 2 AM | ❌ Blocked (outside hours) |
 | `api_call` | `stripe_charge` | production | 10 AM | ⏸️ Pending (restricted resource) |
 
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `check_policy` | Dry-run evaluation of an action |
+| `request_action` | Submit an action to the gateway |
+| `approve_action` / `reject_action` | Human decision on a pending action (in-chat) |
+| `add_policy` / `list_policies` | Manage your organization's policies |
+| `get_audit_trail` | Read your organization's append-only audit entries |
+
 ## Architecture
 
 ```
-AI Agent → MCP Server → Reins Gateway → Internal Systems
-                              ↓
-                    [Policy Engine]
-                    [Identity Check]
-                    [Blast Radius Eval]
-                              ↓
-                    Block / Approve / Route to Human
-                              ↓
-                    [Append-Only Audit Log]
+AI Agent → MCP (remote /mcp or local stdio) → Reins Gateway → Your Systems
+                          ↓
+                [Policy Engine]
+                [Tenant Isolation]
+                [Blast Radius Eval]
+                          ↓
+                Block / Approve / Route to Human (in-chat or Telegram)
+                          ↓
+                [Append-Only Audit Log (per tenant)]
 ```
+
+## Security model
+
+- **Contextual policies** — blast radius, data sensitivity, environment, time-of-day.
+- **Human-in-the-loop** — in-chat on hosted; Telegram on self-hosted.
+- **Append-only audit** — database triggers reject UPDATE/DELETE/TRUNCATE.
+- **Tenant isolation** — all reads/writes scoped to the key's organization.
+- **Key = identity** — tenant keys stored as SHA-256 hashes, never plaintext.
+- **Webhook authentication** — Telegram callbacks validated against a shared secret (fail-closed).
+- **Demo isolation** — the public demo key creates no rows and sends nothing.
 
 ## Self-Hosted Setup
 
@@ -92,13 +131,14 @@ LangSmith provides observability **after** the action. Reins enforces policies *
 
 Reins is the missing **runtime security layer** between your agents and your systems.
 
-## Roadmap
+## Roadmap (not built yet)
 
+- [ ] Self-serve tenant signup + web dashboard
 - [ ] SSO integration (Okta, Entra ID, Google Workspace)
 - [ ] Shadow MCP discovery and inventory
 - [ ] Automated EU AI Act compliance reports
 - [ ] SOC 2 evidence package generator
-- [ ] Slack/Teams approval workflows (in addition to Telegram)
+- [ ] Slack/Teams approval workflows (in addition to Telegram and in-chat)
 
 ## License
 
