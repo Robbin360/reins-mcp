@@ -22,7 +22,7 @@ EU AI Act fines reach 7% of global revenue. SOC 2 auditors demand agent-level tr
 - **URL:** `https://reins-api.onrender.com/mcp`
 - **Header:** `Authorization: Bearer reins_demo_public_2026`
 
-**Option B — local stdio server.** Add this to your MCP config:
+**Option B — local stdio server (proxy).** Add this to your MCP config. The local server proxies `tools/list` and `tools/call` to `REINS_API_URL/mcp`, so it exposes exactly the same **7 tools** as the remote connector:
 
 ```json
 {
@@ -87,9 +87,13 @@ Reins policies are **contextual** — same action, different context, different 
 |---|---|
 | `check_policy` | Dry-run evaluation of an action |
 | `request_action` | Submit an action to the gateway |
-| `approve_action` / `reject_action` | Human decision on a pending action (in-chat) |
-| `add_policy` / `list_policies` | Manage your organization's policies |
+| `approve_action` | Approve a pending action (in-chat) |
+| `reject_action` | Reject a pending action (in-chat) |
+| `add_policy` | Create a policy for your organization |
+| `list_policies` | List global + your organization's policies |
 | `get_audit_trail` | Read your organization's append-only audit entries |
+
+Both install options expose these same 7 tools: the stdio server is a transparent proxy of the hosted `/mcp` endpoint.
 
 ## Architecture
 
@@ -114,6 +118,9 @@ AI Agent → MCP (remote /mcp or local stdio) → Reins Gateway → Your Systems
 - **Key = identity** — tenant keys stored as SHA-256 hashes, never plaintext.
 - **Webhook authentication** — Telegram callbacks validated against a shared secret (fail-closed).
 - **Demo isolation** — the public demo key creates no rows and sends nothing.
+- **Tenant lifecycle** — organizations are tombstoned (`deleted_at`), never deleted; their append-only audit trail is retained.
+
+Version `0.5.0` is read from `package.json` by the local server, `/health` and the hosted MCP server.
 
 ## Self-Hosted Setup
 
