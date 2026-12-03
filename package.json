@@ -3,13 +3,17 @@
   "version": "0.5.0",
   "type": "module",
   "bin": {
-    "reins-mcp": "build/index.js"
+    "reins-mcp": "build/index.js",
+    "reins-hook": "build/bin/reins-hook.js"
   },
   "scripts": {
     "build": "tsc",
     "prepare": "tsc",
     "dev": "tsx watch src/index.ts",
-    "test:client": "tsx examples/test-client.ts"
+    "test:client": "tsx examples/test-client.ts",
+    "test": "npm run build && node --test tests/unit/*.test.mjs",
+    "test:hook": "npm run build && node tests/hook-harness/run.mjs",
+    "sync:policy-engine": "node scripts/sync-policy-engine.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

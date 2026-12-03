@@ -6,3 +6,5 @@ dist/
 *.log
 .DS_Store
 coverage/
+tests/hook-harness/results.json
+tests/hook-harness/RESULTS.md

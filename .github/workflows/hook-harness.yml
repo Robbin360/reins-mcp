@@ -1,0 +1,53 @@
+name: hook-harness
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Hook harness (spawn included)
+        run: npm run test:hook
+
+      - name: Run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f tests/hook-harness/RESULTS.md ]; then
+            cat tests/hook-harness/RESULTS.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hook-harness-${{ matrix.os }}
+          path: |
+            tests/hook-harness/results.json
+            tests/hook-harness/RESULTS.md
+          if-no-files-found: warn
+          retention-days: 30

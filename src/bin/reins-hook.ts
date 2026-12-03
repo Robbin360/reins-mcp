@@ -1,0 +1,376 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import {
+  evaluateAction,
+  type ActionEnvelope,
+  type Decision,
+} from '../policy-engine/index.js';
+import { appVersion } from '../version.js';
+import {
+  appendAudit,
+  findDecisionByToolUseId,
+  flushAudit,
+  readAuditEntries,
+  verifyAuditFile,
+} from '../hook/audit.js';
+import { hookEnvironment, sleepSync } from '../hook/env.js';
+import { buildEnvelope, payloadCwd, readPayload, type HookPayload } from '../hook/io.js';
+import { installHook } from '../hook/install.js';
+import { emitDecision, emitInternalDeny, tinyDecision, writeStderr, writeStdout } from '../hook/mapping.js';
+import { initPolicy, loadHookPolicy } from '../hook/policy-store.js';
+import { digestAction, digestValue, redactPreview } from '../hook/redact.js';
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const command = args[0] ?? 'pre';
+  switch (command) {
+    case 'pre':
+      runPre();
+      return;
+    case 'post':
+      runPost();
+      return;
+    case 'policy':
+      runPolicy(args.slice(1));
+      return;
+    case 'audit':
+      await runAudit(args.slice(1));
+      return;
+    case 'flush':
+      await runFlush(args.slice(1));
+      return;
+    case 'install':
+      runInstall(args.slice(1));
+      return;
+    case 'version':
+    case '--version':
+    case '-v':
+      writeStdout(`reins-hook ${appVersion()}\n`);
+      return;
+    case 'help':
+    case '--help':
+    case '-h':
+      printHelp();
+      return;
+    default:
+      writeStderr(`reins-hook: unknown command '${command}'\n\n`);
+      printHelp(2);
+      process.exit(2);
+  }
+}
+
+function runPre(): void {
+  const started = performance.now();
+  const environment = hookEnvironment();
+  let payload: HookPayload | undefined;
+  let envelope: ActionEnvelope | undefined;
+  let decision: Decision;
+
+  try {
+    const fault = process.env.REINS_HOOK_FAULT;
+    if (fault === 'throw') throw new Error('injected fault (REINS_HOOK_FAULT=throw)');
+    const delay = Number.parseInt(process.env.REINS_HOOK_TEST_DELAY_MS ?? '0', 10);
+    if (Number.isFinite(delay) && delay > 0) sleepSync(delay);
+
+    payload = readPayload(environment);
+    environment.cwd = payloadCwd(payload, environment);
+    envelope = buildEnvelope(payload, environment);
+    const policy = loadHookPolicy(environment);
+    decision = evaluateAction(
+      envelope,
+      policy,
+      {
+        cwd: envelope.action.cwd ?? environment.cwd,
+        homeDir: environment.homeDir,
+        platform: environment.platform,
+        strictPolicy: environment.strict,
+        now: new Date(),
+      },
+      { strictPolicy: environment.strict }
+    );
+    const elapsed = performance.now() - started;
+    if (elapsed > environment.deadlineMs) {
+      decision = tinyDecision(
+        'deny',
+        'hook.deadline-exceeded',
+        `evaluation took ${Math.round(elapsed)} ms, above the ${environment.deadlineMs} ms deadline`,
+        decision.policyVersion
+      );
+    }
+  } catch (error) {
+    decision = tinyDecision('deny', 'hook.internal-error', message(error));
+  }
+
+  const elapsed = performance.now() - started;
+  try {
+    appendAudit(
+      {
+        event: 'decision',
+        tool: envelope?.tool.name ?? 'unknown',
+        toolUseId: payload?.tool_use_id,
+        sessionId: payload?.session_id,
+        agent: envelope?.agent.id ?? 'claude-code',
+        cwd: envelope?.action.cwd ?? environment.cwd,
+        actionDigest: envelope ? digestAction(envelope) : digestValue({ error: decision.reason }),
+        actionPreview: envelope
+          ? redactPreview(envelope.action.command ?? envelope.action.path ?? envelope.tool.name)
+          : '',
+        decision: decision.effect === 'deny' ? 'DENY' : decision.effect === 'ask' ? 'ASK' : 'ALLOW',
+        effect: decision.effect,
+        ruleId: decision.ruleId,
+        reason: decision.reason,
+        policyVersion: decision.policyVersion,
+        policySource: decision.policySource,
+        policyHash: decision.policyHash,
+        latencyMs: round(elapsed),
+      },
+      environment
+    );
+  } catch (error) {
+    decision = tinyDecision(
+      'deny',
+      'audit.write-failed',
+      `fail-closed: audit WAL is not writable (${message(error)})`,
+      decision.policyVersion
+    );
+  }
+
+  emitDecision(decision, payload?.hook_event_name === 'PreToolUse' ? 'PreToolUse' : 'PreToolUse');
+  process.exit(decision.effect === 'deny' ? 2 : 0);
+}
+
+function runPost(): void {
+  const started = performance.now();
+  const environment = hookEnvironment();
+  try {
+    const payload = readPayload(environment);
+    environment.cwd = payloadCwd(payload, environment);
+    const envelope = buildEnvelope(payload, environment);
+    const prior = payload.tool_use_id ? findDecisionByToolUseId(environment.auditPath, payload.tool_use_id) : null;
+    const unexpected = prior?.effect === 'deny';
+    appendAudit(
+      {
+        event: 'tool.completed',
+        tool: envelope.tool.name,
+        toolUseId: payload.tool_use_id,
+        sessionId: payload.session_id,
+        agent: envelope.agent.id,
+        cwd: envelope.action.cwd ?? environment.cwd,
+        actionDigest: digestAction(envelope),
+        actionPreview: redactPreview(envelope.action.command ?? envelope.action.path ?? envelope.tool.name),
+        decision: unexpected ? 'unexpected-after-deny' : prior ? 'observed' : 'unlinked',
+        effect: unexpected ? 'deny' : prior?.effect,
+        ruleId: unexpected ? 'audit.post-after-deny' : prior?.ruleId ?? 'audit.unlinked-post',
+        reason: unexpected
+          ? 'Tool ran after a DENY decision; investigate the client or hook installation'
+          : prior
+            ? `PostToolUse observed after ${prior.effect?.toUpperCase() ?? 'UNKNOWN'} decision`
+            : 'No matching PreToolUse decision in the local WAL',
+        policyVersion: prior?.policyVersion,
+        policySource: prior?.policySource,
+        policyHash: prior?.policyHash,
+        latencyMs: round(performance.now() - started),
+        responseDigest: digestValue(payload.tool_response ?? null),
+      },
+      environment
+    );
+    process.exit(0);
+  } catch (error) {
+    writeStderr(`reins-hook post failed (fail-closed): ${message(error)}\n`);
+    process.exit(2);
+  }
+}
+
+function runPolicy(args: string[]): void {
+  const environment = hookEnvironment();
+  const subcommand = args[0] ?? 'verify';
+  if (subcommand === 'path') {
+    writeStdout(`${environment.policyPath}\n`);
+    return;
+  }
+  if (subcommand === 'init') {
+    try {
+      const protectedPaths = flagValues(args, '--protected');
+      const forced = args.includes('--force');
+      const result = initPolicy(environment, { force: forced, protectedPaths });
+      writeStdout(
+        `${result.created ? 'created' : 'already valid'}: ${result.path}\n` +
+          `version=${result.policy.version} hash=${result.policy.hash}\n`
+      );
+      process.exit(0);
+    } catch (error) {
+      writeStderr(`reins-hook policy init failed: ${message(error)}\n`);
+      process.exit(2);
+    }
+  }
+  if (subcommand === 'show') {
+    const loaded = loadHookPolicy(environment);
+    if (!loaded.snapshot) {
+      writeStderr(`reins-hook policy show failed: ${loaded.reason ?? 'invalid policy'}\n`);
+      process.exit(2);
+    }
+    writeStdout(`${JSON.stringify(loaded.snapshot, null, 2)}\n`);
+    process.exit(0);
+  }
+  if (subcommand === 'verify') {
+    const loaded = loadHookPolicy(environment);
+    if (!loaded.snapshot) {
+      writeStderr(
+        `policy INVALID: ${loaded.reason ?? 'unknown error'}${loaded.issues.length ? `\n- ${loaded.issues.join('\n- ')}` : ''}\n` +
+          `path: ${environment.policyPath}\n`
+      );
+      process.exit(2);
+    }
+    writeStdout(`policy OK: version=${loaded.snapshot.version} hash=${loaded.snapshot.hash}\npath: ${environment.policyPath}\n`);
+    process.exit(0);
+  }
+  writeStderr(`reins-hook policy: unknown subcommand '${subcommand}'\n`);
+  process.exit(2);
+}
+
+async function runAudit(args: string[]): Promise<void> {
+  const environment = hookEnvironment();
+  const subcommand = args[0] ?? 'verify';
+  if (subcommand === 'path') {
+    writeStdout(`${environment.auditPath}\n`);
+    return;
+  }
+  if (subcommand === 'verify') {
+    const explicit = flagValue(args, '--path');
+    const result = verifyAuditFile(explicit ? path.resolve(explicit) : environment.auditPath);
+    if (result.ok) {
+      writeStdout(`audit OK: entries=${result.entries} lastSeq=${result.lastSeq} lastHash=${result.lastHash}\n`);
+      process.exit(0);
+    }
+    writeStderr(`audit INVALID:\n- ${result.errors.join('\n- ')}\n`);
+    process.exit(2);
+  }
+  if (subcommand === 'tail') {
+    const count = Number.parseInt(flagValue(args, '-n') ?? flagValue(args, '--lines') ?? '10', 10);
+    const explicit = flagValue(args, '--path');
+    const entries = readAuditEntries(explicit ? path.resolve(explicit) : environment.auditPath, Number.isFinite(count) ? count : 10);
+    for (const entry of entries) writeStdout(`${JSON.stringify(entry)}\n`);
+    process.exit(0);
+  }
+  writeStderr(`reins-hook audit: unknown subcommand '${subcommand}'\n`);
+  process.exit(2);
+}
+
+async function runFlush(args: string[]): Promise<void> {
+  const environment = hookEnvironment();
+  const baseUrl = flagValue(args, '--url') ?? process.env.REINS_API_URL;
+  const apiKey = flagValue(args, '--key') ?? process.env.REINS_API_KEY;
+  if (!baseUrl) {
+    writeStderr('reins-hook flush: --url or REINS_API_URL is required\n');
+    process.exit(2);
+  }
+  try {
+    const result = await flushAudit(environment, baseUrl, apiKey);
+    writeStdout(`audit flush OK: sent=${result.sent} batches=${result.batches} lastSeq=${result.lastSeq}\n`);
+    writeStdout(`WAL retained (append-only): ${environment.auditPath}\n`);
+    process.exit(0);
+  } catch (error) {
+    writeStderr(`reins-hook flush failed: ${message(error)}\n`);
+    process.exit(2);
+  }
+}
+
+function runInstall(args: string[]): void {
+  try {
+    const settingsPath = flagValue(args, '--settings');
+    const scope = args.includes('--global') ? 'global' : 'project';
+    const print = args.includes('--print');
+    const result = installHook({ scope, settingsPath, print });
+    if (print) {
+      writeStdout(
+        JSON.stringify(
+          {
+            settingsPath: result.settingsPath,
+            hooks: {
+              PreToolUse: [{ type: 'command', command: result.preCommand }],
+              PostToolUse: [{ type: 'command', command: result.postCommand }],
+            },
+          },
+          null,
+          2
+        ) + '\n'
+      );
+      process.exit(0);
+    }
+    writeStdout(`installed Reins hooks in ${result.settingsPath}\n`);
+    writeStdout(`  PreToolUse:  ${result.preCommand}\n`);
+    writeStdout(`  PostToolUse: ${result.postCommand}\n`);
+    const environment = hookEnvironment();
+    writeStdout(`\nNext:\n  reins-hook policy init\n  reins-hook policy verify\n  reins-hook audit verify\n`);
+    writeStdout(`Policy path: ${environment.policyPath}\n`);
+    process.exit(0);
+  } catch (error) {
+    writeStderr(`reins-hook install failed: ${message(error)}\n`);
+    process.exit(2);
+  }
+}
+
+function printHelp(exitCode = 0): void {
+  const text = `reins-hook ${appVersion()}
+
+Usage:
+  reins-hook [pre]                 Evaluate a PreToolUse payload from stdin
+  reins-hook post                  Record a PostToolUse observation
+  reins-hook install [--global]    Install PreToolUse/PostToolUse into .claude/settings.json
+  reins-hook policy init|verify|show|path
+  reins-hook audit verify|tail|path
+  reins-hook flush --url URL [--key KEY]
+  reins-hook version
+
+Environment:
+  REINS_HOME                   Override ~/.reins
+  REINS_POLICY_PATH            Override the policy snapshot path
+  REINS_AUDIT_PATH             Override the WAL path
+  REINS_ENV=production         Fail closed on an invalid/missing policy
+  REINS_REQUIRE_POLICY=1       Fail closed on an invalid/missing policy
+  REINS_HOOK_DEADLINE_MS       Evaluation deadline (default: 1500)
+
+Contract:
+  allow  exit 0, no output
+  ask    exit 0, hookSpecificOutput.permissionDecision="ask"
+  deny   exit 2, reason on stderr
+
+Unknown errors, malformed JSON, empty stdin, and timeouts deny (fail-closed).
+`;
+  if (exitCode === 0) writeStdout(text);
+  else writeStderr(text);
+  process.exit(exitCode);
+}
+
+function flagValue(args: string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  if (index < 0) return undefined;
+  const value = args[index + 1];
+  return value && !value.startsWith('-') ? value : undefined;
+}
+
+function flagValues(args: string[], flag: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    if (args[index] === flag && args[index + 1]) {
+      values.push(args[index + 1]);
+      index++;
+    }
+  }
+  return values;
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function round(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+main().catch((error) => {
+  emitInternalDeny(message(error));
+  process.exit(2);
+});

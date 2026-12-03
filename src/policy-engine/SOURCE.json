@@ -1,0 +1,34 @@
+{
+  "package": "@reins/policy-engine",
+  "sourceCommit": "c5222b4e39053451ed22f2e464e2b11561ad410d",
+  "files": [
+    {
+      "path": "canonical.ts",
+      "sha256": "8f15487324f80a5dfa64eb06b686bc92b08a3725e1b5c5a1ba9c887bbc20ee35"
+    },
+    {
+      "path": "engine.ts",
+      "sha256": "de4245a4b30f1c961fcee9e3e367e2662545364ecbc8c034a899b9c4c120490c"
+    },
+    {
+      "path": "index.ts",
+      "sha256": "da8ab4adcb0b3fdfdb721dd845bb1cd7228e1f12015d901832ca8b0f9fa3e845"
+    },
+    {
+      "path": "paths.ts",
+      "sha256": "28219587ea5524d82f39cea0daae207676f38babc04196998703a91de7160439"
+    },
+    {
+      "path": "policy.ts",
+      "sha256": "c864fd22f226e1cf6a4676d3590e8594404716da0ec0b0114abbcf4edc54a178"
+    },
+    {
+      "path": "shell.ts",
+      "sha256": "60bad02a6258d890faae49864192edf6656655883214fe052ca56654a5c95ec9"
+    },
+    {
+      "path": "types.ts",
+      "sha256": "8d3a6f6b4601302a4c1a1f2a272bab3ccc70e968c9208a9f4b48d67d90b48254"
+    }
+  ]
+}
