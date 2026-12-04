@@ -68,26 +68,47 @@ export interface AuditVerification {
   errors: string[];
 }
 
+export interface LocalAuditHead {
+  schema: 'reins.audit-local-head.v1';
+  installationId: string;
+  seq: number;
+  hash: string;
+  updatedAt: string;
+}
+
+/** O(1) append: validate only the current tail/HWM, never the whole WAL. */
 export function appendAudit(input: AuditInput, environment: HookEnvironment): AuditRecord {
   const auditExisted = fs.existsSync(environment.auditPath);
   ensureAuditDirectory(environment, !auditExisted);
   const lock = acquireLock(`${environment.auditPath}.lock`);
   try {
     const anchor = readAuditAnchor(environment);
-    if (fs.existsSync(environment.auditPath) || anchor) {
-      const verification = verifyAuditFile(environment.auditPath, anchor);
-      if (!verification.ok) {
-        throw new Error(`audit WAL anchor verification failed: ${verification.errors[0]}`);
-      }
+    const localHead = readLocalHead(environment);
+    const walHasContent = fs.existsSync(environment.auditPath) && fs.statSync(environment.auditPath).size > 0;
+    if (!localHead && walHasContent) {
+      throw new Error('audit.local-head-missing: WAL exists but its high-water mark is absent');
     }
     const last = readLastRecord(environment.auditPath);
-    if (anchor && (last?.installationId ?? getInstallationId(environment)) !== anchor.installationId) {
-      throw new Error('audit anchor belongs to a different installation');
+    if (localHead) {
+      if (!last || last.seq !== localHead.seq || last.hash !== localHead.hash) {
+        throw new Error(`audit.local-head-mismatch: WAL tail does not match local head seq ${localHead.seq}`);
+      }
+      if (last.installationId !== localHead.installationId) {
+        throw new Error('audit.local-head-mismatch: installationId changed');
+      }
     }
-    // Reuse the chain's installation id if the side file was lost, so deleting
-    // the id file cannot silently fork the installation identity.
+    if (anchor) {
+      if (!last || last.seq < anchor.seq || (last.seq === anchor.seq && last.hash !== anchor.hash)) {
+        throw new Error(`audit WAL is behind or incompatible with signed server checkpoint seq ${anchor.seq}`);
+      }
+      const installationId = last?.installationId ?? getInstallationId(environment);
+      if (installationId !== anchor.installationId) throw new Error('audit anchor belongs to a different installation');
+    }
     const installationId = last?.installationId ?? getInstallationId(environment);
     const seq = last ? last.seq + 1 : 1;
+    if (environment.auditMaxEntries > 0 && seq > environment.auditMaxEntries) {
+      throw new Error(`audit.buffer-full: entry limit ${environment.auditMaxEntries} reached; reconnect and flush`);
+    }
     const prevHash = last ? last.hash : GENESIS_HASH;
     const body: Omit<AuditRecord, 'hash'> = {
       schema: AUDIT_SCHEMA,
@@ -102,9 +123,16 @@ export function appendAudit(input: AuditInput, environment: HookEnvironment): Au
     };
     const hash = `sha256:${sha256Hex(`${prevHash}\n${canonicalJson(body)}`)}`;
     const record: AuditRecord = { ...body, hash };
+    const line = `${JSON.stringify(record)}\n`;
+    if (environment.auditMaxBytes > 0) {
+      const currentBytes = fs.existsSync(environment.auditPath) ? fs.statSync(environment.auditPath).size : 0;
+      if (currentBytes + Buffer.byteLength(line, 'utf8') > environment.auditMaxBytes) {
+        throw new Error(`audit.buffer-full: byte limit ${environment.auditMaxBytes} reached; reconnect and flush`);
+      }
+    }
     const fd = fs.openSync(environment.auditPath, 'a', 0o600);
     try {
-      fs.writeSync(fd, `${JSON.stringify(record)}\n`, null, 'utf8');
+      fs.writeSync(fd, line, null, 'utf8');
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -118,18 +146,33 @@ export function appendAudit(input: AuditInput, environment: HookEnvironment): Au
       const acl = hardenWindowsAcl([environment.auditPath]);
       if (!acl.ok) throw new Error(`could not harden audit WAL ACL: ${acl.errors.join('; ')}`);
     }
+    writeLocalHead(environment, {
+      schema: 'reins.audit-local-head.v1',
+      installationId,
+      seq,
+      hash,
+      updatedAt: new Date().toISOString(),
+    });
     return record;
   } finally {
     releaseLock(lock);
   }
 }
 
-export function verifyAuditFile(filePath: string, anchor: AuditCheckpoint | null = null): AuditVerification {
+export function verifyAuditFile(
+  filePath: string,
+  anchor: AuditCheckpoint | null = null,
+  localHead?: LocalAuditHead | null
+): AuditVerification {
   const result: AuditVerification = { ok: true, entries: 0, lastSeq: 0, lastHash: GENESIS_HASH, errors: [] };
   if (!fs.existsSync(filePath)) {
     if (anchor && anchor.seq > 0) {
       result.ok = false;
       result.errors.push(`audit WAL is missing behind signed server checkpoint seq ${anchor.seq}`);
+    }
+    if (localHead && localHead.seq > 0) {
+      result.ok = false;
+      result.errors.push(`audit WAL is missing behind local high-water mark seq ${localHead.seq}`);
     }
     return result;
   }
@@ -209,6 +252,23 @@ export function verifyAuditFile(filePath: string, anchor: AuditCheckpoint | null
     }
   }
 
+  if (localHead) {
+    if (result.lastSeq !== localHead.seq) {
+      result.ok = false;
+      result.errors.push(`audit WAL head seq ${result.lastSeq} does not match local high-water mark seq ${localHead.seq}`);
+    } else if (result.lastHash !== localHead.hash) {
+      result.ok = false;
+      result.errors.push('audit WAL head hash does not match the local high-water mark');
+    }
+    if (installationId && installationId !== localHead.installationId) {
+      result.ok = false;
+      result.errors.push('audit WAL installationId does not match the local high-water mark');
+    }
+  } else if (localHead === null && result.entries > 0) {
+    result.ok = false;
+    result.errors.push('audit.local-head-missing: WAL exists but its high-water mark is absent');
+  }
+
   return result;
 }
 
@@ -247,6 +307,46 @@ function writeAuditAnchor(environment: HookEnvironment, checkpoint: AuditCheckpo
   if (!acl.ok) throw new Error(`could not harden audit anchor ACL: ${acl.errors.join('; ')}`);
 }
 
+export function readLocalHead(environment: HookEnvironment): LocalAuditHead | null {
+  const filePath = environment.localHeadPath ?? path.join(environment.reinsHome, 'audit', 'local-head.json');
+  if (!fs.existsSync(filePath)) return null;
+  let parsed: LocalAuditHead;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as LocalAuditHead;
+  } catch {
+    throw new Error('audit.local-head-mismatch: local high-water mark is not valid JSON');
+  }
+  if (
+    parsed?.schema !== 'reins.audit-local-head.v1' ||
+    typeof parsed.installationId !== 'string' ||
+    !Number.isSafeInteger(parsed.seq) || parsed.seq < 1 ||
+    typeof parsed.hash !== 'string' ||
+    typeof parsed.updatedAt !== 'string'
+  ) {
+    throw new Error('audit.local-head-mismatch: local high-water mark is malformed');
+  }
+  return parsed;
+}
+
+function writeLocalHead(environment: HookEnvironment, head: LocalAuditHead): void {
+  const filePath = environment.localHeadPath ?? path.join(environment.reinsHome, 'audit', 'local-head.json');
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const existed = fs.existsSync(filePath);
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  const fd = fs.openSync(temporary, 'w', 0o600);
+  try {
+    fs.writeSync(fd, `${JSON.stringify(head, null, 2)}\n`, null, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temporary, filePath);
+  if (!existed) {
+    const acl = hardenWindowsAcl([filePath]);
+    if (!acl.ok) throw new Error(`could not harden local audit head ACL: ${acl.errors.join('; ')}`);
+  }
+}
+
 export function readAuditEntries(filePath: string, limit?: number): AuditRecord[] {
   if (!fs.existsSync(filePath)) return [];
   const text = fs.readFileSync(filePath, 'utf8');
@@ -255,9 +355,22 @@ export function readAuditEntries(filePath: string, limit?: number): AuditRecord[
   return selected.map((line) => JSON.parse(line) as AuditRecord);
 }
 
+export function withFinalEffects(entries: AuditRecord[]): Array<AuditRecord & { finalEffect?: string }> {
+  const finalByToolUse = new Map<string, string | undefined>();
+  for (const entry of entries) {
+    const key = entry.toolUseId ?? `event:${entry.eventId}`;
+    if (entry.event === 'decision') finalByToolUse.set(key, entry.effect);
+    if (entry.event === 'delivery' && entry.emittedEffect) finalByToolUse.set(key, entry.emittedEffect);
+  }
+  return entries.map((entry) => ({
+    ...entry,
+    finalEffect: finalByToolUse.get(entry.toolUseId ?? `event:${entry.eventId}`) ?? entry.effect,
+  }));
+}
+
 export function findDecisionByToolUseId(filePath: string, toolUseId: string): AuditRecord | null {
   if (!toolUseId || !fs.existsSync(filePath)) return null;
-  const records = readAuditEntries(filePath);
+  const records = withFinalEffects(readAuditEntries(filePath));
   for (let index = records.length - 1; index >= 0; index--) {
     const record = records[index];
     if (record.event === 'decision' && record.toolUseId === toolUseId) return record;
@@ -283,7 +396,7 @@ export async function flushAudit(
   options: { timeoutMs?: number } = {}
 ): Promise<FlushResult> {
   const anchor = readAuditAnchor(environment);
-  const verification = verifyAuditFile(environment.auditPath, anchor);
+  const verification = verifyAuditFile(environment.auditPath, anchor, readLocalHead(environment));
   if (!verification.ok) {
     throw new Error(`refusing to flush a corrupt WAL: ${verification.errors[0]}`);
   }

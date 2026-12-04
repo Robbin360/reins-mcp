@@ -1,6 +1,6 @@
 # Reins — policy, approval & audit for AI agent actions
 
-> Early beta. Local hook enforcement includes the P0.1 security remediation; the hosted control plane remains opt-in. Looking for 3 design partners.
+> Early beta. Local hook enforcement includes the P0.2 delivery/durability remediation; the hosted control plane remains opt-in. Looking for 3 design partners.
 
 Reins has two independent enforcement paths:
 
@@ -15,7 +15,8 @@ The local hook is real enforcement for the tool calls Claude Code sends through 
 
 - **The local hook covers Claude Code `PreToolUse`/`PostToolUse` only.** Other agents and editors need their own adapter. There is still no transparent proxy for arbitrary MCP servers.
 - **Local v1 snapshots are unsigned and are accepted only outside production.** Production requires `reins.policy.v2` with an Ed25519 signature from a public key pinned in the package. The signing private key is not shipped and does not live under `~/.reins`.
-- **WAL anchoring covers the last checkpoint received from the server.** A signed anchor detects truncation, deletion, rollback, and rewriting at or below that checkpoint. Entries newer than the last acknowledged server head are still only locally chained until the next successful flush.
+- **WAL anchoring covers the last checkpoint received from the server.** A signed anchor detects truncation, deletion, rollback, and rewriting at or below that checkpoint. Entries newer than the last acknowledged server head are protected by the local high-water mark, but are not yet anchored remotely.
+- **Asynchronous delivery is not remote durability.** With an API configured, flush runs in the background with retry/backoff. A local ALLOW means the decision and its WAL write completed; it does not mean the server already acknowledged the entry. Compliance/eager mode is available when acknowledgement must gate the action.
 - **Same-user execution is a residual boundary, not absolute containment.** The agent and hook normally share an OS identity. Guards resolve real paths and protect Reins state, and strict mode uses an allowlist, but obfuscated code, runtime-computed paths, or a user who can modify the package/trust root can still bypass policy. Strong containment requires a separate OS identity or broker.
 - **The command guards are not a sandbox.** Even allowlisted commands (`npm test`, `node script.js`) execute repository code with the user's permissions. Network access and side effects inside the workspace are not prevented.
 - **The hosted control plane only sees actions submitted to it.** Calls to other MCP servers are not intercepted.
@@ -71,7 +72,7 @@ Production requires `reins.policy.v2` with:
 - `policyId`, `tenantId`, `sequence`, `issuedAt`, `notBefore`, `expiresAt`, and `keyId`;
 - an Ed25519 signature over canonical JSON, verified against the public trust root pinned in the package;
 - a positive TTL no longer than 24 hours, rejection of future timestamps beyond five minutes of clock skew, and rejection of expired snapshots;
-- monotonic sequence state in `~/.reins/policy-state.json`. Lower sequences, same-sequence content changes, and unauthorized key/policy rotation are rejected as rollback.
+- monotonic sequence state in `~/.reins/policy-state.json`. Lower sequences, same-sequence content changes, and unauthorized key/policy rotation are rejected as rollback. Production also requires a valid signed audit checkpoint before the first ALLOW or ASK (`audit.anchor-required` otherwise).
 
 Missing, unsigned, expired, future, rolled-back, unknown-key, or badly signed policy denies in production. Recomputing SHA-256 does not help because the signature covers the policy body independently of the hash.
 
@@ -88,8 +89,10 @@ Every decision and every `PostToolUse` observation is appended to `~/.reins/audi
 - monotonically increasing `seq`;
 - `prevHash` + `hash` (`sha256:...`) over the canonical record, chaining each entry to the previous one;
 - installation id, host, pid, timestamp, action digest, redacted preview, rule, reason, policy hash, and latency;
-- `engineEffect` versus `emittedEffect`, delivery failures, and structured `PostToolUse` outcome (`success`, `failure`, or `unknown`);
-- append-only writes with `fsync` and an inter-process lock.
+- `engineEffect` versus `emittedEffect`, delivery failures, aggregated `finalEffect` in `audit tail`, and structured `PostToolUse` outcome (`success`, `failure`, or `unknown`);
+- `~/.reins/audit/local-head.json`, an O(1) high-water mark updated atomically after the WAL `fsync`;
+- bounded backlog: `REINS_AUDIT_MAX_ENTRIES` (default 50,000) and `REINS_AUDIT_MAX_BYTES` (default 64 MiB), with explicit `audit.buffer-full` and no deletion of unacknowledged entries;
+- append-only writes with `fsync` and an inter-process lock. Full-chain verification happens in `audit verify` and flush, not on every append.
 
 ```bash
 reins-hook audit verify
@@ -97,7 +100,7 @@ reins-hook audit tail -n 20
 reins-hook audit path
 ```
 
-`audit verify` reports `INVALID` and exits `2` on a hash mismatch, a broken `prevHash`, a sequence gap, a changed `installationId`, a truncated final line, or a local head behind the signed server checkpoint. A `PostToolUse` that observes a tool run after a `DENY` is recorded as `unexpected-after-deny`; a different tool, session, or action digest is recorded as `audit.post-mismatch`.
+`audit verify` reports `INVALID` and exits `2` on a hash mismatch, a broken `prevHash`, a sequence gap, a changed `installationId`, a truncated final line, a WAL/HWM mismatch, an HWM missing with an existing WAL, or a local head behind the signed server checkpoint. Truncation before the first server checkpoint is therefore detected too. A `PostToolUse` that observes a tool run after a `DENY` is recorded as `unexpected-after-deny`; a different tool, session, or action digest is recorded as `audit.post-mismatch`.
 
 ### Flush to the control plane
 
@@ -106,7 +109,36 @@ reins-hook flush --url https://reins-api.onrender.com --key <tenant-key>
 # or REINS_API_URL / REINS_API_KEY
 ```
 
-Flush is **never destructive**. The WAL is not truncated or deleted. When `REINS_API_URL` is configured, eager flush runs after each decision by default (`REINS_EAGER_FLUSH=0` disables it). The ingest response must include a checkpoint with `schema=reins.audit-checkpoint.v1`, `installationId`, `seq`, `hash`, `issuedAt`, `keyId`, and an Ed25519 `signature`. The checkpoint must match the acknowledged local record. Only then are the signed anchor and flush cursor written. Invalid signatures, hash mismatches, and partial failures leave the WAL and cursor unchanged; the next flush retries unsent entries. An eager flush/anchor failure denies the action instead of continuing without evidence.
+Flush is **never destructive**. With `REINS_API_URL` configured, the default is **asynchronous delivery**: the local decision does not wait for the network. A detached worker retries with exponential backoff and preserves the backlog. Delivery failure is recorded as `audit.delivery-failed` without changing the action's `finalEffect`.
+
+`REINS_EAGER_FLUSH=1`, `REINS_COMPLIANCE=1`, or `REINS_MODE=compliance` selects blocking delivery. In that mode a delivery/checkpoint failure denies with `audit.eager-flush-failed`. Policy failures (signature, TTL, rollback), WAL write failures, HWM mismatches, and `audit.buffer-full` always deny independently of the delivery mode.
+
+The ingest response must include a checkpoint with `schema=reins.audit-checkpoint.v1`, `installationId`, `seq`, `hash`, `issuedAt`, `keyId`, and an Ed25519 `signature`. It must match the acknowledged local record. Only then are the signed anchor and cursor written. Invalid signatures, hash mismatches, and partial failures leave the WAL and cursor unchanged; retries resume from the acknowledged sequence.
+
+## Offline behavior and operational limits
+
+Measured on Windows 11, Node v22.23.5, end-to-end process latency (n=8 for local/async, n=3 for eager):
+
+| Mode | Network behavior | Decision | p50 | p95 / max |
+|---|---|---|---:|---:|
+| Local, no API | No network | ALLOW, WAL buffered | **287.36 ms** | 1210.25 ms max |
+| Async, API unreachable | Does not wait for timeout; worker retries | ALLOW, `finalEffect=allow` | **437.22 ms** | 472.26 ms |
+| Async, API online | Decision returns; checkpoint completes in background | ALLOW | **464.75 ms** | 809.60 ms max |
+| Eager/compliance, API unreachable | Waits for the 1500 ms timeout | DENY `audit.eager-flush-failed` | **1925.62 ms** | 2268.39 ms max |
+
+Async durability means the decision is durable locally, not that the server has already acknowledged it. Use eager/compliance when remote acknowledgement must gate execution.
+
+Backlog is capped with `REINS_AUDIT_MAX_ENTRIES` (50,000 by default) and `REINS_AUDIT_MAX_BYTES` (64 MiB by default). Exceeding either limit denies with `audit.buffer-full`; pending entries are never deleted or rotated before acknowledgement. Set a cap to `0` only if unbounded growth is an explicit choice.
+
+Append is O(1) against the local high-water mark. An in-process benchmark including WAL `fsync` and HWM update measured p50 **22.67 ms with 6 entries** and **26.56 ms with 5000 entries**. Full-chain verification is intentionally separate (`audit verify`/flush).
+
+Production requires a signed checkpoint before the first ALLOW or ASK. Production also needs policy renewal **at least every 24 hours** (or sooner with a shorter TTL). Timestamp validation tolerates **5 minutes** of clock skew; a clock behind the signer by more than that rejects `issuedAt`/`notBefore` as future.
+
+Key rotation uses exact `keyId` matching and supports two public roots during transition. Publish both roots, switch signing with a greater policy sequence, then remove the old root after clients update. Older clients reject an unknown key ID fail-closed.
+
+Residual gap: if both WAL and `local-head.json` are deleted before any server checkpoint, the next install is indistinguishable from a fresh one. The state guard blocks the reviewed agent paths and production requires a checkpoint, but a same-user actor with direct filesystem access can still delete both files. Stronger containment requires a separate OS identity or broker.
+
+For the real ingest contract and the 520-entry deployment verification, see `tests/real-api/README.md`. The server accepts historical timestamps and deduplicates by tenant + `installationId` + `seq`; a replay with the same hash is idempotent and the same key with a different hash is rejected.
 
 ### Harness results
 
@@ -137,8 +169,14 @@ The 19-case matrix mixes destructive cases (`DENY`), benign controls (`ALLOW`), 
 | `REINS_HOOK_DEADLINE_MS` | Evaluation deadline (default `1500`) |
 | `REINS_HOOK_MAX_INPUT_BYTES` | stdin safety limit (default 1 MiB) |
 | `REINS_STRICT_ALLOWLIST=1` | Known commands + workspace args only; everything else ASK/DENY |
-| `REINS_EAGER_FLUSH=0` | Disable eager flush when `REINS_API_URL` is set |
-| `REINS_FLUSH_TIMEOUT_MS` | Eager flush timeout (default `1500`) |
+| `REINS_EAGER_FLUSH=1` | Opt into blocking delivery (default is async) |
+| `REINS_COMPLIANCE=1` | Require a valid signed checkpoint for the current action |
+| `REINS_ASYNC_FLUSH=0` | Disable the background worker while keeping local WAL |
+| `REINS_FLUSH_TIMEOUT_MS` | Per-request timeout (default `1500`) |
+| `REINS_FLUSH_ATTEMPTS` | Background attempts (default `3`) |
+| `REINS_FLUSH_BACKOFF_MS` | Initial exponential backoff (default `250`) |
+| `REINS_AUDIT_MAX_ENTRIES` | Backlog cap (default `50000`; `0` disables) |
+| `REINS_AUDIT_MAX_BYTES` | Backlog byte cap (default `67108864`; `0` disables) |
 
 ## Hosted control plane
 

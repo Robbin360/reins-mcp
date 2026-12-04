@@ -287,7 +287,7 @@ test('signed WAL anchor detects truncation and blocks the next action', async (t
   });
   try {
     const allowed = await pre(f, 'Bash', { command: 'npm test' }, {
-      env: { REINS_API_URL: server.url, REINS_EAGER_FLUSH: '1', REINS_FLUSH_TIMEOUT_MS: '3000' },
+      env: { REINS_API_URL: server.url, REINS_EAGER_FLUSH: '1', REINS_COMPLIANCE: '1', REINS_FLUSH_TIMEOUT_MS: '3000' },
     });
     assert.equal(allowed.exit, 0, allowed.stderr);
     assert.equal(JSON.parse(fs.readFileSync(f.anchorPath, 'utf8')).seq, 1);

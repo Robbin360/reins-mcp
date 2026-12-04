@@ -14,12 +14,15 @@ import {
   flushAudit,
   readAuditAnchor,
   readAuditEntries,
+  readLocalHead,
   verifyAuditFile,
+  withFinalEffects,
 } from '../hook/audit.js';
 import { hookEnvironment, sleepSync } from '../hook/env.js';
 import { buildEnvelope, payloadCwd, readPayload, type HookPayload } from '../hook/io.js';
 import { installHook, uninstallHook } from '../hook/install.js';
 import { hardenWindowsAcl } from '../hook/acl.js';
+import { runBackgroundFlush, startAsyncFlush } from '../hook/delivery.js';
 import { deliverDecision, emitInternalDeny, planDecision, tinyDecision, writeStderr, writeStdout, type DecisionEmission } from '../hook/mapping.js';
 import { initPolicy, loadHookPolicy } from '../hook/policy-store.js';
 import { digestAction, digestValue, redactPreview } from '../hook/redact.js';
@@ -111,20 +114,38 @@ async function runPre(): Promise<void> {
     decision = tinyDecision('deny', 'hook.internal-error', message(error));
   }
 
+  if (environment.strict && decision.effect !== 'deny') {
+    try {
+      if (!readAuditAnchor(environment)) {
+        decision = tinyDecision(
+          'deny',
+          'audit.anchor-required',
+          'production requires a valid signed audit checkpoint before the first ALLOW or ASK',
+          decision.policyVersion
+        );
+      }
+    } catch (error) {
+      decision = tinyDecision('deny', 'audit.anchor-required', message(error), decision.policyVersion);
+    }
+  }
+
   let emission = planDecision(decision, environment.client);
   const elapsed = performance.now() - started;
   try {
     appendAudit(decisionAuditInput(emission, decision, envelope, payload, environment, elapsed), environment);
   } catch (error) {
     const engineEffect = decision.effect;
+    const auditRule = message(error).startsWith('audit.buffer-full') ? 'audit.buffer-full' : 'audit.write-failed';
     decision = tinyDecision(
       'deny',
-      'audit.write-failed',
+      auditRule,
       `fail-closed: audit WAL is not writable or its signed anchor is inconsistent (${message(error)})`,
       decision.policyVersion
     );
     emission = { ...planDecision(decision, environment.client), engineEffect };
   }
+
+  if (environment.asyncFlush) startAsyncFlush(environment);
 
   if (environment.eagerFlush && environment.apiUrl) {
     try {
@@ -233,7 +254,8 @@ async function runPost(): Promise<void> {
         prior.sessionId !== payload.session_id ||
         prior.actionDigest !== actionDigest)
     );
-    const unexpected = !mismatch && prior?.effect === 'deny';
+    const priorEffect = prior && 'finalEffect' in prior ? String(prior.finalEffect) : prior?.effect;
+    const unexpected = !mismatch && priorEffect === 'deny';
     const outcome = toolOutcome(payload.tool_response);
     appendAudit(
       {
@@ -266,6 +288,7 @@ async function runPost(): Promise<void> {
       },
       environment
     );
+    if (environment.asyncFlush) startAsyncFlush(environment);
     if (environment.eagerFlush && environment.apiUrl) {
       await flushAudit(environment, environment.apiUrl, environment.apiKey, {
         timeoutMs: environment.flushTimeoutMs,
@@ -369,7 +392,11 @@ async function runAudit(args: string[]): Promise<void> {
   }
   if (subcommand === 'verify') {
     const explicit = flagValue(args, '--path');
-    const result = verifyAuditFile(explicit ? path.resolve(explicit) : environment.auditPath, readAuditAnchor(environment));
+    const result = verifyAuditFile(
+      explicit ? path.resolve(explicit) : environment.auditPath,
+      readAuditAnchor(environment),
+      explicit ? undefined : readLocalHead(environment)
+    );
     if (result.ok) {
       writeStdout(`audit OK: entries=${result.entries} lastSeq=${result.lastSeq} lastHash=${result.lastHash}\n`);
       process.exit(0);
@@ -381,7 +408,7 @@ async function runAudit(args: string[]): Promise<void> {
     const count = Number.parseInt(flagValue(args, '-n') ?? flagValue(args, '--lines') ?? '10', 10);
     const explicit = flagValue(args, '--path');
     const entries = readAuditEntries(explicit ? path.resolve(explicit) : environment.auditPath, Number.isFinite(count) ? count : 10);
-    for (const entry of entries) writeStdout(`${JSON.stringify(entry)}\n`);
+    for (const entry of withFinalEffects(entries)) writeStdout(`${JSON.stringify(entry)}\n`);
     process.exit(0);
   }
   writeStderr(`reins-hook audit: unknown subcommand '${subcommand}'\n`);
@@ -397,7 +424,14 @@ async function runFlush(args: string[]): Promise<void> {
     process.exit(2);
   }
   try {
-    const result = await flushAudit(environment, baseUrl, apiKey);
+    const background = args.includes('--background');
+    const result = background
+      ? await runBackgroundFlush(environment, baseUrl, apiKey)
+      : await flushAudit(environment, baseUrl, apiKey);
+    if (!result) {
+      writeStdout('audit flush worker already active; backlog retained\n');
+      process.exit(0);
+    }
     writeStdout(`audit flush OK: sent=${result.sent} batches=${result.batches} lastSeq=${result.lastSeq}\n`);
     writeStdout(`WAL retained (append-only): ${environment.auditPath}\n`);
     process.exit(0);

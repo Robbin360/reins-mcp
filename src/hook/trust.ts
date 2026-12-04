@@ -5,8 +5,11 @@ import type { HookEnvironment } from './env.js';
 
 export function loadTrustStore(kind: 'policy' | 'audit', environment: HookEnvironment): TrustStore {
   const override = kind === 'policy' ? process.env.REINS_POLICY_TRUST_PATH : process.env.REINS_AUDIT_TRUST_PATH;
-  // Test-only trust injection is never honored in production/sensitive mode.
-  if (override && !environment.strict) return parseTrustStore(fs.readFileSync(override, 'utf8'));
+  // Trust injection is for tests only and is never honored by a real
+  // production/sensitive deployment. REINS_ENV=test is explicit.
+  if (override && (!environment.strict || process.env.REINS_ENV === 'test')) {
+    return parseTrustStore(fs.readFileSync(override, 'utf8'));
+  }
   const pinned = kind === 'policy' ? PINNED_POLICY_TRUST : PINNED_AUDIT_TRUST;
   return new TrustStore(pinned.keys.map((key) => ({ keyId: key.keyId, publicKey: key.publicKey })));
 }

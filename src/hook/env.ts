@@ -9,6 +9,8 @@ export interface HookEnvironment {
   auditPath: string;
   cursorPath: string;
   auditAnchorPath: string;
+  localHeadPath: string;
+  workerLockPath: string;
   installationIdPath: string;
   protectedStatePaths: string[];
   platform: NodeJS.Platform;
@@ -18,7 +20,13 @@ export interface HookEnvironment {
   deadlineMs: number;
   maxInputBytes: number;
   flushTimeoutMs: number;
+  flushAttempts: number;
+  flushBackoffMs: number;
+  auditMaxEntries: number;
+  auditMaxBytes: number;
   eagerFlush: boolean;
+  asyncFlush: boolean;
+  compliance: boolean;
   apiUrl?: string;
   apiKey?: string;
   cwd: string;
@@ -48,6 +56,8 @@ export function hookEnvironment(
     : path.join(reinsHome, 'audit', 'flush-cursor.json');
   const policyStatePath = path.join(reinsHome, 'policy-state.json');
   const auditAnchorPath = path.join(reinsHome, 'audit', 'server-anchor.json');
+  const localHeadPath = path.join(reinsHome, 'audit', 'local-head.json');
+  const workerLockPath = path.join(reinsHome, 'audit', 'flush-worker.lock');
   const installationIdPath = path.join(reinsHome, 'installation-id');
   const strict =
     env.REINS_ENV === 'production' ||
@@ -58,6 +68,8 @@ export function hookEnvironment(
   const clientFlag = argv.indexOf('--client');
   const client = (clientFlag >= 0 ? argv[clientFlag + 1] : undefined) ?? env.REINS_CLIENT ?? 'generic';
   const apiUrl = env.REINS_API_URL;
+  const compliance = env.REINS_COMPLIANCE === '1' || env.REINS_MODE === 'compliance';
+  const eagerFlush = Boolean(apiUrl) && (compliance || env.REINS_EAGER_FLUSH === '1');
 
   return {
     homeDir,
@@ -67,6 +79,8 @@ export function hookEnvironment(
     auditPath,
     cursorPath,
     auditAnchorPath,
+    localHeadPath,
+    workerLockPath,
     installationIdPath,
     protectedStatePaths: [
       reinsHome,
@@ -75,6 +89,8 @@ export function hookEnvironment(
       auditPath,
       cursorPath,
       auditAnchorPath,
+      localHeadPath,
+      workerLockPath,
       installationIdPath,
     ],
     platform: process.platform,
@@ -84,7 +100,13 @@ export function hookEnvironment(
     deadlineMs: parsePositiveInt(env.REINS_HOOK_DEADLINE_MS, 1500),
     maxInputBytes: parsePositiveInt(env.REINS_HOOK_MAX_INPUT_BYTES, 1024 * 1024),
     flushTimeoutMs: parsePositiveInt(env.REINS_FLUSH_TIMEOUT_MS, 1500),
-    eagerFlush: Boolean(apiUrl) && env.REINS_EAGER_FLUSH !== '0',
+    flushAttempts: parsePositiveInt(env.REINS_FLUSH_ATTEMPTS, 3),
+    flushBackoffMs: parseNonNegativeInt(env.REINS_FLUSH_BACKOFF_MS, 250),
+    auditMaxEntries: parseNonNegativeInt(env.REINS_AUDIT_MAX_ENTRIES, 50_000),
+    auditMaxBytes: parseNonNegativeInt(env.REINS_AUDIT_MAX_BYTES, 64 * 1024 * 1024),
+    eagerFlush,
+    asyncFlush: Boolean(apiUrl) && !eagerFlush && env.REINS_ASYNC_FLUSH !== '0',
+    compliance,
     apiUrl,
     apiKey: env.REINS_API_KEY,
     cwd: process.cwd(),
@@ -95,6 +117,12 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseNonNegativeInt(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 /** Synchronous sleep; used only by the fault-injection harness. */
