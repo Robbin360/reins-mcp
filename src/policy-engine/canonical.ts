@@ -29,9 +29,22 @@ export function hashObject(value: unknown): string {
   return `sha256:${sha256Hex(canonicalJson(value))}`;
 }
 
-/** Hash a policy document while excluding its own `hash` field. */
+/** Hash a legacy v1 policy document while excluding its own `hash` field. */
 export function hashPolicyDocument(document: Record<string, unknown>): string {
   const copy: Record<string, unknown> = { ...document };
   delete copy.hash;
   return hashObject(copy);
+}
+
+/** The exact canonical payload covered by a v2 policy's hash and signature. */
+export function policyV2SigningPayload(document: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...document };
+  delete copy.hash;
+  delete copy.signature;
+  return copy;
+}
+
+/** Hash a v2 policy over the same payload that is signed. */
+export function hashPolicyV2Document(document: Record<string, unknown>): string {
+  return hashObject(policyV2SigningPayload(document));
 }

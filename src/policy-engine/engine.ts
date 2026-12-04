@@ -12,8 +12,8 @@ import type {
   PolicySnapshot,
   Severity,
 } from './types.js';
-import { isInsidePath, isSecretPath, isSystemPath, normalizePath, resolveActionPath, samePath, defaultProtectedPaths } from './paths.js';
-import { analyzeShell } from './shell.js';
+import { isInsidePath, isSecretPath, isSystemPath, normalizePath, protectedStatePath, resolveActionPath, samePath, defaultProtectedPaths } from './paths.js';
+import { analyzeShell, evaluateShellAllowlist } from './shell.js';
 
 const EFFECT_RANK: Record<Effect, number> = { allow: 1, ask: 2, deny: 3 };
 const SEVERITY_RANK: Record<Severity, number> = { low: 1, medium: 2, high: 3, critical: 4 };
@@ -24,6 +24,7 @@ const DESTRUCTIVE_MCP_VERBS = /(?:^|[_-])(?:delete|remove|drop|destroy|terminate
 
 export interface EvaluateOptions {
   strictPolicy?: boolean;
+  strictAllowlist?: boolean;
   now?: Date;
 }
 
@@ -119,6 +120,21 @@ export function evaluateAction(
   }
 
   const defaultEffect = policy.snapshot?.defaultEffect ?? 'allow';
+  if ((options.strictAllowlist || ctx.strictAllowlist) && defaultEffect === 'allow') {
+    const allowlist = evaluateStrictAllowlist(envelope, ctx);
+    if (allowlist.effect !== 'allow') {
+      return {
+        effect: allowlist.effect,
+        ruleId: allowlist.ruleId,
+        reason: allowlist.reason,
+        severity: allowlist.severity,
+        policyVersion,
+        policySource,
+        policyHash,
+        findings: [...findings, allowlist],
+      };
+    }
+  }
   const defaultFinding: PolicyFinding = {
     ruleId:
       defaultEffect === 'allow'
@@ -182,10 +198,17 @@ function evaluateBuiltins(envelope: ActionEnvelope, snapshot: PolicySnapshot | n
       if (parsed.server.toLowerCase() === 'filesystem' && MCP_WRITE_TOOLS.has(parsed.tool.toLowerCase())) {
         findings.push(deny('mcp.filesystem-write', 'high', `MCP filesystem tool '${parsed.tool}' can modify files`));
       }
-      const pathValue = stringArg(envelope.action.args, ['file_path', 'path', 'target_file', 'filename', 'destination']);
-      if (pathValue && MCP_WRITE_TOOLS.has(parsed.tool.toLowerCase())) {
-        findings.push(...evaluateFilePath(pathValue, 'file.write', envelope, snapshot, ctx));
+      const pathValues = stringArgs(envelope.action.args, [
+        'file_path', 'path', 'target_file', 'filename', 'destination',
+        'source', 'source_path', 'destination_path', 'old_path', 'new_path',
+      ]);
+      if (MCP_WRITE_TOOLS.has(parsed.tool.toLowerCase())) {
+        for (const pathValue of pathValues) {
+          findings.push(...evaluateFilePath(pathValue, 'file.write', envelope, snapshot, ctx));
+        }
       }
+      const mcpCommand = stringArg(envelope.action.args, ['command', 'cmd', 'script']);
+      if (mcpCommand) findings.push(...analyzeShell(mcpCommand, ctx));
       if (DESTRUCTIVE_MCP_VERBS.test(parsed.tool) && !MCP_WRITE_TOOLS.has(parsed.tool.toLowerCase()) && !MCP_SHELL_SERVERS.has(parsed.server.toLowerCase())) {
         findings.push(ask('mcp.destructive-verb', 'high', `MCP tool '${parsed.tool}' looks destructive`));
       }
@@ -204,6 +227,9 @@ function evaluateFilePath(
 ): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
   const resolved = resolveActionPath(rawPath, ctx);
+  if (kind === 'file.write' && protectedStatePath(resolved, ctx)) {
+    findings.push(deny('reins.state-write', 'critical', 'Agent actions cannot modify Reins policy or audit state'));
+  }
   const base = path.basename(resolved).toLowerCase();
   const outside = !isInsidePath(ctx.cwd, resolved, ctx) && !samePath(ctx.cwd, resolved, ctx);
   const protectedPaths = [
@@ -282,6 +308,28 @@ function ruleMatches(rule: PolicyRule, envelope: ActionEnvelope, ctx: Evaluation
   return true;
 }
 
+function evaluateStrictAllowlist(envelope: ActionEnvelope, ctx: EvaluationContext): PolicyFinding {
+  const kind = envelope.tool.kind;
+  if (kind === 'shell') return evaluateShellAllowlist(envelope.action.command ?? '', ctx);
+  if (kind === 'file.write' || kind === 'file.read') {
+    const rawPath = envelope.action.path ?? stringArg(envelope.action.args, ['file_path', 'path', 'target_file', 'filename']);
+    if (!rawPath) return ask('strict.missing-path', 'high', 'Strict mode requires a resolvable workspace path');
+    const resolved = resolveActionPath(rawPath, ctx);
+    if (!isInsidePath(ctx.cwd, resolved, ctx)) {
+      return ask('strict.path-outside-workspace', 'high', 'Strict allowlist paths must stay inside the workspace');
+    }
+    return { ruleId: 'strict.workspace-file', effect: 'allow', severity: 'low', reason: 'Workspace-scoped file action', builtin: true };
+  }
+  if (kind === 'mcp') {
+    const parsed = parseMcpTool(envelope.tool.name);
+    if (parsed && /^(?:get|list|read|search|query|describe|inspect)(?:$|[_-])/i.test(parsed.tool)) {
+      return { ruleId: 'strict.mcp-readonly', effect: 'allow', severity: 'low', reason: 'Read-only MCP method name', builtin: true };
+    }
+    return ask('strict.mcp-not-allowlisted', 'high', 'MCP method is not in the strict read-only allowlist');
+  }
+  return ask('strict.tool-not-allowlisted', 'high', `Tool kind '${kind}' is not in the strict allowlist`);
+}
+
 function chooseFinding(findings: PolicyFinding[]): PolicyFinding | null {
   let winner: PolicyFinding | null = null;
   for (const finding of findings) {
@@ -323,6 +371,13 @@ export function globMatch(pattern: string, value: string): boolean {
     .replace(/\*/g, '.*')
     .replace(/\?/g, '.');
   return new RegExp(`^${expression}$`, 'i').test(value);
+}
+
+function stringArgs(args: Record<string, unknown> | undefined, keys: string[]): string[] {
+  if (!args) return [];
+  return keys
+    .map((key) => args[key])
+    .filter((value): value is string => typeof value === 'string' && value.trim() !== '');
 }
 
 function stringArg(args: Record<string, unknown> | undefined, keys: string[]): string | undefined {

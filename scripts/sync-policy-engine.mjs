@@ -32,10 +32,12 @@ function copyDirectory(from, to, prefix = '') {
       continue;
     }
     if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
-    const content = fs.readFileSync(source);
+    // Normalize line endings so SOURCE.json hashes and generated files are
+    // identical on Windows, macOS, and Linux checkouts.
+    const content = fs.readFileSync(source, 'utf8').replace(/\r\n/g, '\n');
     const header = `// GENERATED from reins-platform/packages/policy-engine/src/${relative}\n// Do not edit here. Run: npm run sync:policy-engine\n\n`;
-    fs.writeFileSync(destination, header + content.toString('utf8'));
-    files.push({ path: relative, sha256: createHash('sha256').update(content).digest('hex') });
+    fs.writeFileSync(destination, header + content);
+    files.push({ path: relative, sha256: createHash('sha256').update(content, 'utf8').digest('hex') });
   }
 }
 

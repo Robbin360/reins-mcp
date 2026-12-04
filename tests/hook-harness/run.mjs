@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { createBaselinePolicy, serializePolicy } from '../../build/policy-engine/index.js';
+import { canonicalJson, createBaselinePolicy, serializePolicy } from '../../build/policy-engine/index.js';
 import { makeCases } from './cases.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -21,6 +22,11 @@ const reinsHome = path.join(root, 'reins');
 const policyPath = path.join(reinsHome, 'policies.json');
 const auditPath = path.join(reinsHome, 'audit', 'wal.jsonl');
 const cursorPath = path.join(reinsHome, 'audit', 'flush-cursor.json');
+const auditTrustPath = path.join(root, 'audit-trust.json');
+const auditKeys = generateKeyPairSync('ed25519');
+fs.writeFileSync(auditTrustPath, JSON.stringify({
+  keys: [{ keyId: 'harness-audit', publicKey: auditKeys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') }],
+}));
 
 const baseEnv = { ...process.env };
 for (const key of Object.keys(baseEnv)) {
@@ -30,6 +36,7 @@ Object.assign(baseEnv, {
   HOME: home,
   USERPROFILE: home,
   REINS_HOME: reinsHome,
+  REINS_AUDIT_TRUST_PATH: auditTrustPath,
   NO_COLOR: '1',
 });
 
@@ -59,7 +66,10 @@ function payloadFor(testCase) {
 function runProcess(args, input, extraEnv = {}) {
   return new Promise((resolve) => {
     const started = performance.now();
-    const child = spawn(process.execPath, [hook, ...args], {
+    const effectiveArgs = args[0] === 'pre' && !args.includes('--client')
+      ? [...args, '--client', 'claude-code']
+      : args;
+    const child = spawn(process.execPath, [hook, ...effectiveArgs], {
       cwd,
       env: { ...baseEnv, ...extraEnv },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -243,8 +253,18 @@ async function main() {
       try {
         const payload = JSON.parse(body);
         if (requestCount === 1) {
+          const acknowledged = payload.entries[0];
+          const checkpoint = {
+            schema: 'reins.audit-checkpoint.v1',
+            installationId: acknowledged.installationId,
+            seq: acknowledged.seq,
+            hash: acknowledged.hash,
+            issuedAt: new Date().toISOString(),
+            keyId: 'harness-audit',
+          };
+          const signature = sign(null, Buffer.from(canonicalJson(checkpoint)), auditKeys.privateKey).toString('base64');
           response.writeHead(200, { 'content-type': 'application/json' });
-          response.end(JSON.stringify({ acceptedSeq: payload.entries[0].seq }));
+          response.end(JSON.stringify({ acceptedSeq: acknowledged.seq, checkpoint: { ...checkpoint, signature } }));
         } else {
           response.writeHead(500, { 'content-type': 'text/plain' });
           response.end('partial failure');
@@ -295,7 +315,7 @@ async function main() {
     failClosed: { matched: failMatched, total: failClosed.length, cases: failClosed },
     policyFailClosed: { matched: policyMatched, total: policyFailClosed.length, cases: policyFailClosed },
     audit: { verified: auditVerified, tamperDetected },
-    flush: { ok: flushOk, exit: flush.exit, unsentRetained, cursorPartial, requests: requestCount },
+    flush: { ok: flushOk, exit: flush.exit, unsentRetained, cursorPartial, requests: requestCount, stderr: flush.stderr.replace(/\s+/g, ' ').trim().slice(0, 400) },
     latency: {
       samples: latencySamples.length,
       p50: percentile(latencySamples, 50),

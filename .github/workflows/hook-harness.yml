@@ -19,6 +19,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Read pinned engine source commit
+        id: engine
+        shell: bash
+        run: echo "commit=$(node -p "require('./src/policy-engine/SOURCE.json').sourceCommit")" >> "$GITHUB_OUTPUT"
+
+      - name: Check out canonical policy engine
+        uses: actions/checkout@v4
+        with:
+          repository: Robbin360/reins-platform
+          ref: ${{ steps.engine.outputs.commit }}
+          path: reins-platform
+
+      - name: Verify vendored engine has zero drift
+        shell: bash
+        env:
+          REINS_PLATFORM_DIR: ${{ github.workspace }}/reins-platform
+        run: |
+          node scripts/sync-policy-engine.mjs
+          git diff --exit-code -- src/policy-engine
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -27,8 +47,11 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Unit tests
-        run: npm test
+      - name: Unit and security tests
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee unit-security-tests.log
 
       - name: Hook harness (spawn included)
         run: npm run test:hook
@@ -49,5 +72,6 @@ jobs:
           path: |
             tests/hook-harness/results.json
             tests/hook-harness/RESULTS.md
+            unit-security-tests.log
           if-no-files-found: warn
           retention-days: 30

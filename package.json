@@ -11,8 +11,9 @@
     "prepare": "tsc",
     "dev": "tsx watch src/index.ts",
     "test:client": "tsx examples/test-client.ts",
-    "test": "npm run build && node --test tests/unit/*.test.mjs",
+    "test": "npm run build && node --test tests/unit/*.test.mjs tests/integration/*.test.mjs",
     "test:hook": "npm run build && node tests/hook-harness/run.mjs",
+    "test:security": "npm run build && node --test tests/integration/security.test.mjs",
     "sync:policy-engine": "node scripts/sync-policy-engine.mjs"
   },
   "dependencies": {

@@ -4,11 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { canonicalJson, sha256Hex } from '../policy-engine/index.js';
 import { sleepSync, type HookEnvironment } from './env.js';
+import { loadTrustStore, verifySignedDocument } from './trust.js';
+import { hardenWindowsAcl } from './acl.js';
 
 export const AUDIT_SCHEMA = 'reins.audit.v1';
 export const GENESIS_HASH = 'GENESIS';
 
-export type AuditEvent = 'decision' | 'tool.completed';
+export type AuditEvent = 'decision' | 'tool.completed' | 'delivery';
+
+export interface AuditCheckpoint {
+  schema: 'reins.audit-checkpoint.v1';
+  installationId: string;
+  seq: number;
+  hash: string;
+  issuedAt: string;
+  keyId: string;
+  signature: string;
+}
 
 export interface AuditInput {
   event: AuditEvent;
@@ -28,6 +40,12 @@ export interface AuditInput {
   policyHash?: string;
   latencyMs?: number;
   responseDigest?: string;
+  engineEffect?: string;
+  emittedEffect?: string;
+  deliveryError?: string;
+  outcome?: 'success' | 'failure' | 'unknown';
+  outcomeDetail?: string;
+  preActionDigest?: string;
 }
 
 export interface AuditRecord extends AuditInput {
@@ -51,10 +69,21 @@ export interface AuditVerification {
 }
 
 export function appendAudit(input: AuditInput, environment: HookEnvironment): AuditRecord {
-  ensureAuditDirectory(environment);
+  const auditExisted = fs.existsSync(environment.auditPath);
+  ensureAuditDirectory(environment, !auditExisted);
   const lock = acquireLock(`${environment.auditPath}.lock`);
   try {
+    const anchor = readAuditAnchor(environment);
+    if (fs.existsSync(environment.auditPath) || anchor) {
+      const verification = verifyAuditFile(environment.auditPath, anchor);
+      if (!verification.ok) {
+        throw new Error(`audit WAL anchor verification failed: ${verification.errors[0]}`);
+      }
+    }
     const last = readLastRecord(environment.auditPath);
+    if (anchor && (last?.installationId ?? getInstallationId(environment)) !== anchor.installationId) {
+      throw new Error('audit anchor belongs to a different installation');
+    }
     // Reuse the chain's installation id if the side file was lost, so deleting
     // the id file cannot silently fork the installation identity.
     const installationId = last?.installationId ?? getInstallationId(environment);
@@ -83,7 +112,11 @@ export function appendAudit(input: AuditInput, environment: HookEnvironment): Au
     try {
       fs.chmodSync(environment.auditPath, 0o600);
     } catch {
-      // Windows does not expose POSIX modes.
+      // Windows uses explicit ACLs below.
+    }
+    if (!auditExisted) {
+      const acl = hardenWindowsAcl([environment.auditPath]);
+      if (!acl.ok) throw new Error(`could not harden audit WAL ACL: ${acl.errors.join('; ')}`);
     }
     return record;
   } finally {
@@ -91,11 +124,13 @@ export function appendAudit(input: AuditInput, environment: HookEnvironment): Au
   }
 }
 
-export function verifyAuditFile(filePath: string): AuditVerification {
+export function verifyAuditFile(filePath: string, anchor: AuditCheckpoint | null = null): AuditVerification {
   const result: AuditVerification = { ok: true, entries: 0, lastSeq: 0, lastHash: GENESIS_HASH, errors: [] };
   if (!fs.existsSync(filePath)) {
-    // A missing WAL is indistinguishable from a never-used install. Deletion
-    // detection requires an external anchor, which is a later-phase feature.
+    if (anchor && anchor.seq > 0) {
+      result.ok = false;
+      result.errors.push(`audit WAL is missing behind signed server checkpoint seq ${anchor.seq}`);
+    }
     return result;
   }
   const text = fs.readFileSync(filePath, 'utf8');
@@ -107,6 +142,7 @@ export function verifyAuditFile(filePath: string): AuditVerification {
   let previousHash = GENESIS_HASH;
   let expectedSeq = 1;
   let installationId: string | null = null;
+  const recordsBySeq = new Map<number, AuditRecord>();
 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
@@ -147,12 +183,68 @@ export function verifyAuditFile(filePath: string): AuditVerification {
     }
     previousHash = record.hash;
     expectedSeq = record.seq + 1;
+    recordsBySeq.set(record.seq, record);
     result.entries += 1;
     result.lastSeq = record.seq;
     result.lastHash = record.hash;
   }
 
+  if (anchor && anchor.seq > 0) {
+    if (result.lastSeq < anchor.seq) {
+      result.ok = false;
+      result.errors.push(`audit WAL head seq ${result.lastSeq} is behind signed server checkpoint seq ${anchor.seq}`);
+    } else {
+      const anchored = recordsBySeq.get(anchor.seq);
+      if (!anchored) {
+        result.ok = false;
+        result.errors.push(`audit WAL does not contain signed server checkpoint seq ${anchor.seq}`);
+      } else if (anchored.hash !== anchor.hash) {
+        result.ok = false;
+        result.errors.push(`audit WAL hash at seq ${anchor.seq} does not match the signed server checkpoint`);
+      }
+    }
+    if (installationId && installationId !== anchor.installationId) {
+      result.ok = false;
+      result.errors.push('audit WAL installationId does not match the signed server checkpoint');
+    }
+  }
+
   return result;
+}
+
+export function readAuditAnchor(environment: HookEnvironment): AuditCheckpoint | null {
+  const filePath = environment.auditAnchorPath ?? path.join(environment.reinsHome, 'audit', 'server-anchor.json');
+  if (!fs.existsSync(filePath)) return null;
+  let parsed: AuditCheckpoint;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as AuditCheckpoint;
+  } catch {
+    throw new Error('audit server checkpoint is not valid JSON');
+  }
+  if (
+    parsed?.schema !== 'reins.audit-checkpoint.v1' ||
+    typeof parsed.installationId !== 'string' ||
+    !Number.isSafeInteger(parsed.seq) || parsed.seq < 1 ||
+    typeof parsed.hash !== 'string' ||
+    typeof parsed.issuedAt !== 'string' || Number.isNaN(Date.parse(parsed.issuedAt))
+  ) {
+    throw new Error('audit server checkpoint is malformed');
+  }
+  if (!verifySignedDocument(parsed as unknown as Record<string, unknown>, loadTrustStore('audit', environment))) {
+    throw new Error('audit server checkpoint signature is invalid');
+  }
+  return parsed;
+}
+
+function writeAuditAnchor(environment: HookEnvironment, checkpoint: AuditCheckpoint): void {
+  const filePath = environment.auditAnchorPath ?? path.join(environment.reinsHome, 'audit', 'server-anchor.json');
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(path.dirname(filePath), 0o700); } catch { /* Windows ACLs are separate. */ }
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(checkpoint, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(temporary, filePath);
+  const acl = hardenWindowsAcl([filePath]);
+  if (!acl.ok) throw new Error(`could not harden audit anchor ACL: ${acl.errors.join('; ')}`);
 }
 
 export function readAuditEntries(filePath: string, limit?: number): AuditRecord[] {
@@ -187,13 +279,18 @@ export interface FlushResult {
 export async function flushAudit(
   environment: HookEnvironment,
   baseUrl: string,
-  apiKey?: string
+  apiKey?: string,
+  options: { timeoutMs?: number } = {}
 ): Promise<FlushResult> {
-  const verification = verifyAuditFile(environment.auditPath);
+  const anchor = readAuditAnchor(environment);
+  const verification = verifyAuditFile(environment.auditPath, anchor);
   if (!verification.ok) {
     throw new Error(`refusing to flush a corrupt WAL: ${verification.errors[0]}`);
   }
   const cursor = readCursor(environment.cursorPath);
+  if (verification.lastSeq < cursor.lastSeq) {
+    throw new Error(`local WAL seq ${verification.lastSeq} is behind the flush cursor seq ${cursor.lastSeq}`);
+  }
   const allEntries = readAuditEntries(environment.auditPath).filter((entry) => entry.seq > cursor.lastSeq);
   if (allEntries.length === 0) return { sent: 0, lastSeq: cursor.lastSeq, batches: 0 };
 
@@ -210,12 +307,12 @@ export async function flushAudit(
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       },
       body: JSON.stringify({ entries: batch }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
     });
     if (!response.ok) {
       throw new Error(`audit ingest failed with HTTP ${response.status}; ${allEntries.length - sent} entries remain in the WAL`);
     }
-    const payload = (await response.json()) as { acceptedSeq?: unknown; lastSeq?: unknown };
+    const payload = (await response.json()) as { acceptedSeq?: unknown; lastSeq?: unknown; checkpoint?: unknown };
     const acceptedSeq = typeof payload.acceptedSeq === 'number' ? payload.acceptedSeq : typeof payload.lastSeq === 'number' ? payload.lastSeq : null;
     if (
       acceptedSeq === null ||
@@ -225,6 +322,20 @@ export async function flushAudit(
     ) {
       throw new Error('audit ingest did not return a valid acceptedSeq; no cursor advance');
     }
+    const acknowledged = batch.find((entry) => entry.seq === acceptedSeq);
+    const checkpoint = payload.checkpoint as AuditCheckpoint | undefined;
+    if (
+      !acknowledged ||
+      !checkpoint ||
+      checkpoint.schema !== 'reins.audit-checkpoint.v1' ||
+      checkpoint.seq !== acceptedSeq ||
+      checkpoint.hash !== acknowledged.hash ||
+      checkpoint.installationId !== acknowledged.installationId ||
+      !verifySignedDocument(checkpoint as unknown as Record<string, unknown>, loadTrustStore('audit', environment))
+    ) {
+      throw new Error('audit ingest did not return a valid signed checkpoint; no cursor advance');
+    }
+    writeAuditAnchor(environment, checkpoint);
     writeCursor(environment.cursorPath, { lastSeq: acceptedSeq, updatedAt: new Date().toISOString() });
     sent += batch.filter((entry) => entry.seq <= acceptedSeq).length;
     lastAcked = acceptedSeq;
@@ -249,9 +360,12 @@ function readCursor(filePath: string): FlushCursor {
 
 function writeCursor(filePath: string, cursor: FlushCursor): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(path.dirname(filePath), 0o700); } catch { /* Windows ACLs are separate. */ }
   const temporary = `${filePath}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, `${JSON.stringify(cursor, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(temporary, filePath);
+  const acl = hardenWindowsAcl([filePath]);
+  if (!acl.ok) throw new Error(`could not harden flush cursor ACL: ${acl.errors.join('; ')}`);
 }
 
 export function getInstallationId(environment: HookEnvironment): string {
@@ -271,12 +385,23 @@ export function getInstallationId(environment: HookEnvironment): string {
   const temporary = `${environment.installationIdPath}.${process.pid}.tmp`;
   fs.writeFileSync(temporary, `${id}\n`, { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(temporary, environment.installationIdPath);
+  const acl = hardenWindowsAcl([environment.installationIdPath]);
+  if (!acl.ok) throw new Error(`could not harden installation id ACL: ${acl.errors.join('; ')}`);
   return id;
 }
 
-function ensureAuditDirectory(environment: HookEnvironment): void {
+function ensureAuditDirectory(environment: HookEnvironment, harden: boolean): void {
+  const directories = [environment.reinsHome, path.dirname(environment.auditPath)];
+  const missing = directories.filter((directory) => !fs.existsSync(directory));
   fs.mkdirSync(path.dirname(environment.auditPath), { recursive: true, mode: 0o700 });
   fs.mkdirSync(environment.reinsHome, { recursive: true, mode: 0o700 });
+  for (const directory of directories) {
+    try { fs.chmodSync(directory, 0o700); } catch { /* Windows ACLs are separate. */ }
+  }
+  if (harden || missing.length > 0) {
+    const acl = hardenWindowsAcl(directories);
+    if (!acl.ok) throw new Error(`could not harden audit directory ACLs: ${acl.errors.join('; ')}`);
+  }
 }
 
 function readLastRecord(filePath: string): AuditRecord | null {

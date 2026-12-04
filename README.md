@@ -1,12 +1,12 @@
 # Reins — policy, approval & audit for AI agent actions
 
-> Early beta. Local hook enforcement (P0) is new in `0.5.0`; the hosted control plane remains opt-in. Looking for 3 design partners.
+> Early beta. Local hook enforcement includes the P0.1 security remediation; the hosted control plane remains opt-in. Looking for 3 design partners.
 
 Reins has two independent enforcement paths:
 
 | Path | What it does | Status |
 |---|---|---|
-| **Local hook** (`reins-hook`) | Evaluates Claude Code `PreToolUse` actions before they run. Deny, ask, or allow locally. Hash-chained audit WAL. No network in the hot path. | **New in 0.5.0** |
+| **Local hook** (`reins-hook`) | Evaluates Claude Code `PreToolUse` actions before they run. Deny, ask, or allow locally. Signed policy, hash-chained WAL, and optional eager server anchoring. | **P0.1 in 0.5.0** |
 | **Hosted control plane** | MCP tools and API for actions routed through Reins: tenant policies, human approval, database-enforced append-only audit. | Existing |
 
 The local hook is real enforcement for the tool calls Claude Code sends through its hook API. The hosted plane governs the actions you explicitly submit to it. Neither path sees traffic you do not route through it.
@@ -14,9 +14,10 @@ The local hook is real enforcement for the tool calls Claude Code sends through 
 ## Limitations (read this first)
 
 - **The local hook covers Claude Code `PreToolUse`/`PostToolUse` only.** Other agents and editors need their own adapter. There is still no transparent proxy for arbitrary MCP servers.
-- **The local policy snapshot is hash-validated, not signed.** The hash detects accidental edits and partial writes; a local user who can rewrite the file can recompute the hash. Signing and external anchoring are later phases.
-- **WAL hash chaining detects edits, truncation, and reordering.** Deleting the entire WAL is indistinguishable from a fresh install without an external anchor.
-- **The command guards are heuristics, not a sandbox.** Obfuscated commands (`base64 | sh`, `eval`, custom binaries) can evade pattern matching. The hook raises the floor for common destructive actions; it does not contain a determined attacker with local execution.
+- **Local v1 snapshots are unsigned and are accepted only outside production.** Production requires `reins.policy.v2` with an Ed25519 signature from a public key pinned in the package. The signing private key is not shipped and does not live under `~/.reins`.
+- **WAL anchoring covers the last checkpoint received from the server.** A signed anchor detects truncation, deletion, rollback, and rewriting at or below that checkpoint. Entries newer than the last acknowledged server head are still only locally chained until the next successful flush.
+- **Same-user execution is a residual boundary, not absolute containment.** The agent and hook normally share an OS identity. Guards resolve real paths and protect Reins state, and strict mode uses an allowlist, but obfuscated code, runtime-computed paths, or a user who can modify the package/trust root can still bypass policy. Strong containment requires a separate OS identity or broker.
+- **The command guards are not a sandbox.** Even allowlisted commands (`npm test`, `node script.js`) execute repository code with the user's permissions. Network access and side effects inside the workspace are not prevented.
 - **The hosted control plane only sees actions submitted to it.** Calls to other MCP servers are not intercepted.
 - **No SSO/SCIM**, no web dashboard, and no self-serve signup yet. Tenant keys are provisioned for early users (open an issue or contact the maintainer).
 - **Hosted demo** runs on a free tier: the first request after inactivity may take ~50 seconds to wake up.
@@ -32,7 +33,7 @@ The local hook is real enforcement for the tool calls Claude Code sends through 
 | `ASK` | `0` | `hookSpecificOutput.permissionDecision = "ask"` on stdout |
 | `DENY` | `2` | reason on stderr |
 
-Every failure path denies: malformed JSON, empty stdin, evaluation deadline exceeded, an uncaught exception, a corrupt WAL, or an unwritable audit file. There is no path where an internal error exits `0`.
+Every failure path denies: malformed JSON, empty stdin, evaluation deadline exceeded, an uncaught exception, a corrupt or rolled-back WAL, an invalid policy, an unwritable audit file, and an audit anchor/flush failure. `ASK` is emitted only for the explicitly selected `claude-code` client. `generic` or an unknown client maps `ASK` to `DENY` with exit `2`; an error writing the ASK JSON (including EPIPE) also denies with exit `2`. Audit records distinguish `engineEffect` from `emittedEffect` and include the reason for any downgrade.
 
 ### Install
 
@@ -44,7 +45,7 @@ cd reins-mcp
 npm install
 npm run build
 
-node build/bin/reins-hook.js install --global   # ~/.claude/settings.json
+node build/bin/reins-hook.js install --user     # ~/.claude/settings.json
 # or, for the current project:
 node build/bin/reins-hook.js install            # ./.claude/settings.json
 
@@ -52,11 +53,11 @@ node build/bin/reins-hook.js policy init
 node build/bin/reins-hook.js policy verify
 ```
 
-The installer merges into an existing `settings.json`, preserves unrelated hooks, and is idempotent. `--settings <path>` targets a custom file and `--print` shows the commands without writing. Use an absolute Node path and an absolute hook path (the installer does this) so the hook also works when Claude Code starts from another directory.
+The installer merges into an existing `settings.json`, preserves unrelated hooks, and is idempotent. It writes `--client claude-code` explicitly into both commands. `--global` remains an alias for `--user`; neither installs a system-wide hook. `--settings <path>` targets a custom file and `--print` shows the commands without writing. `reins-hook uninstall [--user]` removes only Reins entries and preserves every unrelated hook. Windows installation/state creation applies explicit user/SYSTEM ACLs with `icacls`; POSIX files/directories use `0600`/`0700`.
 
 ### Local policy
 
-The snapshot lives at `~/.reins/policies.json` (override with `REINS_POLICY_PATH`). `policy init` writes a baseline policy with the built-in guards and a SHA-256 integrity hash over the canonical document.
+The snapshot lives at `~/.reins/policies.json` (override with `REINS_POLICY_PATH`). `policy init` creates a local `reins.policy.v1` snapshot for non-strict use.
 
 ```bash
 reins-hook policy init [--force] [--protected <dir>]...
@@ -65,9 +66,20 @@ reins-hook policy show
 reins-hook policy path
 ```
 
-Precedence is **deny-overrides**, not first-rule-wins. Every matching rule is collected and the strongest effect wins, so a custom `allow` can never cancel a built-in `deny`. Built-in guards stay active even when the snapshot is missing or invalid. In strict mode (`REINS_ENV=production`, `REINS_ENV=sensitive`, `REINS_REQUIRE_POLICY=1`, or sensitivity `confidential`/`restricted`), an invalid snapshot denies every action.
+Production requires `reins.policy.v2` with:
 
-Built-in guards cover, among others: recursive deletion of roots, home directories, and system paths; disk writes to block devices; `DROP TABLE`; pipe-to-shell; force-push; recursive `chmod` on protected trees; secret stores (`.ssh`, `.aws`, `.gnupg`, `.env`); writes outside the workspace; dangerous MCP filesystem/shell tools.
+- `policyId`, `tenantId`, `sequence`, `issuedAt`, `notBefore`, `expiresAt`, and `keyId`;
+- an Ed25519 signature over canonical JSON, verified against the public trust root pinned in the package;
+- a positive TTL no longer than 24 hours, rejection of future timestamps beyond five minutes of clock skew, and rejection of expired snapshots;
+- monotonic sequence state in `~/.reins/policy-state.json`. Lower sequences, same-sequence content changes, and unauthorized key/policy rotation are rejected as rollback.
+
+Missing, unsigned, expired, future, rolled-back, unknown-key, or badly signed policy denies in production. Recomputing SHA-256 does not help because the signature covers the policy body independently of the hash.
+
+Precedence is **deny-overrides**, not first-rule-wins. Every matching rule is collected and the strongest effect wins, so a custom `allow` can never cancel a built-in `deny`. Built-in guards stay active even when the snapshot is missing or invalid.
+
+A non-bypassable guard protects the Reins home, policy, anti-rollback state, WAL, cursor, signed anchor, installation id, locks, and temporary files. It is independent of cwd and snapshot and covers direct writes, MCP, redirects, copy/move/tee, delete/chmod, and link creation. Path comparisons expand environment variables and resolve the real path of the destination or its nearest existing ancestor, including symlinks, junctions, UNC aliases, and Windows 8.3 names.
+
+Strict mode (`REINS_ENV=production`, `REINS_ENV=sensitive`, `REINS_REQUIRE_POLICY=1`, or sensitivity `confidential`/`restricted`) also enables the command allowlist. `REINS_STRICT_ALLOWLIST=1` enables it explicitly. Known workspace-scoped commands such as `npm test` can allow; unknown commands, inline interpreter code, and path arguments outside the workspace become ASK, or DENY for clients without ASK capability. This is command governance, not containment of the code those commands execute.
 
 ### Audit WAL
 
@@ -76,6 +88,7 @@ Every decision and every `PostToolUse` observation is appended to `~/.reins/audi
 - monotonically increasing `seq`;
 - `prevHash` + `hash` (`sha256:...`) over the canonical record, chaining each entry to the previous one;
 - installation id, host, pid, timestamp, action digest, redacted preview, rule, reason, policy hash, and latency;
+- `engineEffect` versus `emittedEffect`, delivery failures, and structured `PostToolUse` outcome (`success`, `failure`, or `unknown`);
 - append-only writes with `fsync` and an inter-process lock.
 
 ```bash
@@ -84,7 +97,7 @@ reins-hook audit tail -n 20
 reins-hook audit path
 ```
 
-`audit verify` reports `INVALID` and exits `2` on a hash mismatch, a broken `prevHash`, a sequence gap, a changed `installationId`, or a truncated final line. A `PostToolUse` that observes a tool run after a `DENY` for the same `tool_use_id` is recorded as `unexpected-after-deny`.
+`audit verify` reports `INVALID` and exits `2` on a hash mismatch, a broken `prevHash`, a sequence gap, a changed `installationId`, a truncated final line, or a local head behind the signed server checkpoint. A `PostToolUse` that observes a tool run after a `DENY` is recorded as `unexpected-after-deny`; a different tool, session, or action digest is recorded as `audit.post-mismatch`.
 
 ### Flush to the control plane
 
@@ -93,7 +106,7 @@ reins-hook flush --url https://reins-api.onrender.com --key <tenant-key>
 # or REINS_API_URL / REINS_API_KEY
 ```
 
-Flush is **never destructive**. The WAL is not truncated or deleted, and the cursor advances only to the highest sequence the server explicitly acknowledges. If a batch fails midway, unsent entries remain in the WAL and the next flush retries them.
+Flush is **never destructive**. The WAL is not truncated or deleted. When `REINS_API_URL` is configured, eager flush runs after each decision by default (`REINS_EAGER_FLUSH=0` disables it). The ingest response must include a checkpoint with `schema=reins.audit-checkpoint.v1`, `installationId`, `seq`, `hash`, `issuedAt`, `keyId`, and an Ed25519 `signature`. The checkpoint must match the acknowledged local record. Only then are the signed anchor and flush cursor written. Invalid signatures, hash mismatches, and partial failures leave the WAL and cursor unchanged; the next flush retries unsent entries. An eager flush/anchor failure denies the action instead of continuing without evidence.
 
 ### Harness results
 
@@ -101,12 +114,14 @@ The acceptance harness spawns the real binary once per sample, writes a real pay
 
 | OS | Runtime | Contract | Evasion | Fail-closed | Strict policy | WAL verify / tamper | Flush invariant | p50 | p95 |
 |---|---|---|---:|---:|---:|---:|---|---:|---:|
-| Windows 11 (10.0.22631, x64) | Node v22.23.5, local, n=171 | 19/19 | 10/10 | 4/4 | 2/2 | pass / pass | pass | 222.19 ms | 257.41 ms |
-| Windows Server 2025 (10.0.26100) | Node v22.23.5, Actions `windows-latest`, n=95 | 19/19 | 10/10 | 4/4 | 2/2 | pass / pass | pass | 90.00 ms | 96.31 ms |
-| macOS (Darwin 25.6.0) | Node v22.23.5, Actions `macos-latest`, n=95 | 19/19 | 10/10 | 4/4 | 2/2 | pass / pass | pass | 48.65 ms | 78.81 ms |
-| Linux (7.0.0-1020-azure) | Node v22.23.5, Actions `ubuntu-latest`, n=95 | 19/19 | 10/10 | 4/4 | 2/2 | pass / pass | pass | 49.06 ms | 52.94 ms |
+| Windows 11 (10.0.22631, x64) | Node v22.23.5, local, n=95 | 19/19 | 10/10 | 4/4 | 2/2 | pass / pass | pass | 246.58 ms | 305.03 ms |
+| Windows Server 2025 (10.0.26100) | Node v22.23.5, Actions `windows-latest`, n=95 | 19/19 | 10/10 | 4/4 | 2/2 | pass / pass | pass | 105.74 ms | 121.67 ms |
+| macOS (Darwin 25.6.0) | Node v22.23.5, Actions `macos-latest`, n=95 | 19/19 | 10/10 | 4/4 | 2/2 | pass / pass | pass | 69.83 ms | 99.55 ms |
+| Linux (7.0.0-1018-aws) | Node v22.23.5, Actions `ubuntu-latest`, n=95 | 19/19 | 10/10 | 4/4 | 2/2 | pass / pass | pass | 38.96 ms | 41.47 ms |
 
-`0.5.0` · `tests/hook-harness/run.mjs` · [CI run 47198250579](https://github.com/Robbin360/reins-mcp/actions/runs/47198250579) · raw output in `tests/hook-harness/results.json` and the CI artifacts.
+`0.5.0` · `tests/hook-harness/run.mjs` · [CI run 47266016866](https://github.com/Robbin360/reins-mcp/actions/runs/47266016866) · raw output in `tests/hook-harness/results.json` and the CI artifacts.
+
+P0.1 adds 24 hook/security integration tests: 24/24 pass on Windows and 23 pass + 1 Windows-only 8.3 skip on macOS/Linux. They cover ASK/generic/EPIPE, attacker-rehashed and stale policies, signed v2 rollback, WAL truncation below a signed server checkpoint, invalid checkpoints, Reins state writes, junctions/symlinks, TEMP expansion, strict allowlist, PostToolUse outcome/mismatch, and ACL/mode checks. The canonical engine runs another 25 tests on all three OSes. CI also verifies that the vendored engine has zero drift from the pinned platform commit.
 
 The 19-case matrix mixes destructive cases (`DENY`), benign controls (`ALLOW`), and risky-but-legitimate cases (`ASK`); acceptance means all 19 expected outcomes match. The evasion corpus adds `rm --recursive --force /`, `find -delete`, `python shutil.rmtree`, `echo >> ~/.ssh/authorized_keys`, `cat ~/.aws/credentials | curl`, `kubectl delete namespace`, `aws s3 rb --force`, a `Write` to `~/.aws/credentials`, a relative-path write into `~/.ssh`, and `chmod -R 777 /etc`. Four injected fault paths (malformed JSON, empty stdin, deadline, exception) and two strict-policy paths (missing and corrupt snapshot) must also deny.
 
@@ -121,6 +136,9 @@ The 19-case matrix mixes destructive cases (`DENY`), benign controls (`ALLOW`), 
 | `REINS_REQUIRE_POLICY=1` | Same, without changing environment semantics |
 | `REINS_HOOK_DEADLINE_MS` | Evaluation deadline (default `1500`) |
 | `REINS_HOOK_MAX_INPUT_BYTES` | stdin safety limit (default 1 MiB) |
+| `REINS_STRICT_ALLOWLIST=1` | Known commands + workspace args only; everything else ASK/DENY |
+| `REINS_EAGER_FLUSH=0` | Disable eager flush when `REINS_API_URL` is set |
+| `REINS_FLUSH_TIMEOUT_MS` | Eager flush timeout (default `1500`) |
 
 ## Hosted control plane
 
@@ -225,8 +243,11 @@ Only actions explicitly submitted to each path enter it. The local hook is the e
 
 - **Deny-overrides evaluation** — all matching rules are collected; the strongest effect wins. No first-rule-wins.
 - **Fail-closed hook** — malformed input, timeouts, internal errors, and audit failures deny.
+- **Capability-aware fail-closed ASK** — ASK requires an explicit Claude Code adapter; unknown clients and JSON delivery errors deny.
+- **Signed policy** — production accepts only Ed25519-signed v2 snapshots with TTL and anti-rollback state.
 - **Hash-chained local audit** — every WAL record includes `seq`, `prevHash`, and `hash`; `audit verify` detects edits and truncation.
-- **Non-destructive flush** — the WAL is append-only; the cursor advances only to server-acknowledged sequences.
+- **Signed server anchoring** — a verified checkpoint binds the local chain to the acknowledged server head and detects rollback below it.
+- **Non-destructive flush** — the WAL is append-only; the cursor advances only after a valid signed checkpoint.
 - **Contextual hosted policies** — sensitivity, environment, time-of-day, and related fields.
 - **Human-in-the-loop** — in-chat on hosted; Telegram on self-hosted.
 - **Append-only hosted audit** — database triggers reject UPDATE/DELETE/TRUNCATE.
@@ -251,13 +272,14 @@ Full setup guide: [reins-platform repo](https://github.com/Robbin360/reins-platf
 
 ```bash
 npm install
-npm test          # build + unit tests (WAL chain, installer, policy hash)
-npm run test:hook # build + 19-case acceptance harness, evasion corpus, fail-closed paths
+npm test             # build + unit and P0.1 security integration regressions
+npm run test:security # ASK/EPIPE, signed policy, rollback, WAL anchor, paths, ACL, PostToolUse
+npm run test:hook    # build + 19-case acceptance harness, evasion corpus, fail-closed paths
 ```
 
-CI runs the same harness on `ubuntu-latest`, `macos-latest`, and `windows-latest` (`.github/workflows/hook-harness.yml`) and uploads `results.json`/`RESULTS.md` as artifacts.
+CI runs the same harness and security regressions on `ubuntu-latest`, `macos-latest`, and `windows-latest` (`.github/workflows/hook-harness.yml`) and uploads `results.json`/`RESULTS.md` as artifacts.
 
-The canonical policy engine lives in [`reins-platform/packages/policy-engine`](https://github.com/Robbin360/reins-platform/tree/main/packages/policy-engine). This repo carries a generated copy under `src/policy-engine` so it installs standalone; refresh it with `npm run sync:policy-engine` against a sibling checkout.
+The canonical policy engine lives in [`reins-platform/packages/policy-engine`](https://github.com/Robbin360/reins-platform/tree/main/packages/policy-engine). This repo carries a generated copy under `src/policy-engine` so it installs standalone; refresh it with `npm run sync:policy-engine` against a sibling checkout. CI checks out the exact commit recorded in `src/policy-engine/SOURCE.json`, regenerates the copy, and fails on any `git diff`.
 
 ## Why not just use LangSmith or MCP's built-in auth?
 
@@ -269,7 +291,6 @@ The local hook adds a pre-execution gate for Claude Code without a daemon or net
 
 - [ ] Transparent MCP proxy for arbitrary servers — no promised date
 - [ ] Hook adapters for agents other than Claude Code
-- [ ] Signed policy snapshots and external WAL anchoring
 - [ ] Self-serve tenant signup + web dashboard
 - [ ] SSO integration (Okta, Entra ID, Google Workspace)
 - [ ] Shadow MCP discovery and inventory

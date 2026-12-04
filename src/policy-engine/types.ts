@@ -62,17 +62,34 @@ export interface PolicyWorkspace {
   protectedPaths: string[];
 }
 
-export interface PolicySnapshot {
-  schema: 'reins.policy.v1';
+export interface PolicySnapshotBase {
   version: string;
   tenantId: string;
   issuedAt: string;
-  expiresAt?: string;
   defaultEffect: Effect;
   workspace: PolicyWorkspace;
   rules: PolicyRule[];
   hash: string;
 }
+
+/** Legacy local policy. Unsigned v1 snapshots are accepted only in non-strict mode. */
+export interface PolicySnapshotV1 extends PolicySnapshotBase {
+  schema: 'reins.policy.v1';
+  expiresAt?: string;
+}
+
+/** Signed control-plane policy with anti-rollback metadata. */
+export interface PolicySnapshotV2 extends PolicySnapshotBase {
+  schema: 'reins.policy.v2';
+  policyId: string;
+  sequence: number;
+  notBefore: string;
+  expiresAt: string;
+  keyId: string;
+  signature: string;
+}
+
+export type PolicySnapshot = PolicySnapshotV1 | PolicySnapshotV2;
 
 export interface PolicyLoadResult {
   snapshot: PolicySnapshot | null;
@@ -106,6 +123,9 @@ export interface EvaluationContext {
   cwd: string;
   homeDir: string;
   platform?: NodeJS.Platform | string;
+  env?: NodeJS.ProcessEnv;
+  protectedStatePaths?: string[];
   strictPolicy?: boolean;
+  strictAllowlist?: boolean;
   now?: Date;
 }

@@ -12,13 +12,15 @@ import {
   appendAudit,
   findDecisionByToolUseId,
   flushAudit,
+  readAuditAnchor,
   readAuditEntries,
   verifyAuditFile,
 } from '../hook/audit.js';
 import { hookEnvironment, sleepSync } from '../hook/env.js';
 import { buildEnvelope, payloadCwd, readPayload, type HookPayload } from '../hook/io.js';
-import { installHook } from '../hook/install.js';
-import { emitDecision, emitInternalDeny, tinyDecision, writeStderr, writeStdout } from '../hook/mapping.js';
+import { installHook, uninstallHook } from '../hook/install.js';
+import { hardenWindowsAcl } from '../hook/acl.js';
+import { deliverDecision, emitInternalDeny, planDecision, tinyDecision, writeStderr, writeStdout, type DecisionEmission } from '../hook/mapping.js';
 import { initPolicy, loadHookPolicy } from '../hook/policy-store.js';
 import { digestAction, digestValue, redactPreview } from '../hook/redact.js';
 
@@ -27,10 +29,10 @@ async function main(): Promise<void> {
   const command = args[0] ?? 'pre';
   switch (command) {
     case 'pre':
-      runPre();
+      await runPre();
       return;
     case 'post':
-      runPost();
+      await runPost();
       return;
     case 'policy':
       runPolicy(args.slice(1));
@@ -43,6 +45,9 @@ async function main(): Promise<void> {
       return;
     case 'install':
       runInstall(args.slice(1));
+      return;
+    case 'uninstall':
+      runUninstall(args.slice(1));
       return;
     case 'version':
     case '--version':
@@ -61,7 +66,7 @@ async function main(): Promise<void> {
   }
 }
 
-function runPre(): void {
+async function runPre(): Promise<void> {
   const started = performance.now();
   const environment = hookEnvironment();
   let payload: HookPayload | undefined;
@@ -85,10 +90,13 @@ function runPre(): void {
         cwd: envelope.action.cwd ?? environment.cwd,
         homeDir: environment.homeDir,
         platform: environment.platform,
+        env: process.env,
+        protectedStatePaths: environment.protectedStatePaths,
         strictPolicy: environment.strict,
+        strictAllowlist: environment.strictAllowlist,
         now: new Date(),
       },
-      { strictPolicy: environment.strict }
+      { strictPolicy: environment.strict, strictAllowlist: environment.strictAllowlist }
     );
     const elapsed = performance.now() - started;
     if (elapsed > environment.deadlineMs) {
@@ -103,45 +111,114 @@ function runPre(): void {
     decision = tinyDecision('deny', 'hook.internal-error', message(error));
   }
 
+  let emission = planDecision(decision, environment.client);
   const elapsed = performance.now() - started;
   try {
-    appendAudit(
-      {
-        event: 'decision',
-        tool: envelope?.tool.name ?? 'unknown',
-        toolUseId: payload?.tool_use_id,
-        sessionId: payload?.session_id,
-        agent: envelope?.agent.id ?? 'claude-code',
-        cwd: envelope?.action.cwd ?? environment.cwd,
-        actionDigest: envelope ? digestAction(envelope) : digestValue({ error: decision.reason }),
-        actionPreview: envelope
-          ? redactPreview(envelope.action.command ?? envelope.action.path ?? envelope.tool.name)
-          : '',
-        decision: decision.effect === 'deny' ? 'DENY' : decision.effect === 'ask' ? 'ASK' : 'ALLOW',
-        effect: decision.effect,
-        ruleId: decision.ruleId,
-        reason: decision.reason,
-        policyVersion: decision.policyVersion,
-        policySource: decision.policySource,
-        policyHash: decision.policyHash,
-        latencyMs: round(elapsed),
-      },
-      environment
-    );
+    appendAudit(decisionAuditInput(emission, decision, envelope, payload, environment, elapsed), environment);
   } catch (error) {
+    const engineEffect = decision.effect;
     decision = tinyDecision(
       'deny',
       'audit.write-failed',
-      `fail-closed: audit WAL is not writable (${message(error)})`,
+      `fail-closed: audit WAL is not writable or its signed anchor is inconsistent (${message(error)})`,
       decision.policyVersion
     );
+    emission = { ...planDecision(decision, environment.client), engineEffect };
   }
 
-  emitDecision(decision, payload?.hook_event_name === 'PreToolUse' ? 'PreToolUse' : 'PreToolUse');
-  process.exit(decision.effect === 'deny' ? 2 : 0);
+  if (environment.eagerFlush && environment.apiUrl) {
+    try {
+      await flushAudit(environment, environment.apiUrl, environment.apiKey, {
+        timeoutMs: environment.flushTimeoutMs,
+      });
+    } catch (error) {
+      const engineEffect = emission.engineEffect;
+      decision = tinyDecision(
+        'deny',
+        'audit.eager-flush-failed',
+        `eager signed audit checkpoint failed (${message(error)})`,
+        decision.policyVersion
+      );
+      emission = { ...planDecision(decision, environment.client), engineEffect };
+      try {
+        appendAudit(deliveryAuditInput(emission, envelope, payload, environment, started), environment);
+      } catch {
+        // The deny remains fail-closed even if the follow-up audit cannot be written.
+      }
+    }
+  }
+
+  emission = deliverDecision(emission);
+  if (emission.deliveryError) {
+    try {
+      appendAudit(deliveryAuditInput(emission, envelope, payload, environment, started), environment);
+    } catch {
+      // Delivery already failed closed with exit 2.
+    }
+  }
+  process.exit(emission.exitCode);
 }
 
-function runPost(): void {
+function decisionAuditInput(
+  emission: DecisionEmission,
+  decision: Decision,
+  envelope: ActionEnvelope | undefined,
+  payload: HookPayload | undefined,
+  environment: ReturnType<typeof hookEnvironment>,
+  elapsed: number
+) {
+  return {
+    event: 'decision' as const,
+    tool: envelope?.tool.name ?? 'unknown',
+    toolUseId: payload?.tool_use_id,
+    sessionId: payload?.session_id,
+    agent: envelope?.agent.id ?? 'generic',
+    cwd: envelope?.action.cwd ?? environment.cwd,
+    actionDigest: envelope ? digestAction(envelope) : digestValue({ error: decision.reason }),
+    actionPreview: envelope
+      ? redactPreview(envelope.action.command ?? envelope.action.path ?? envelope.tool.name)
+      : '',
+    decision: emission.emittedEffect.toUpperCase(),
+    effect: emission.emittedEffect,
+    engineEffect: emission.engineEffect,
+    emittedEffect: emission.emittedEffect,
+    ruleId: emission.ruleId,
+    reason: emission.reason,
+    policyVersion: decision.policyVersion,
+    policySource: decision.policySource,
+    policyHash: decision.policyHash,
+    latencyMs: round(elapsed),
+  };
+}
+
+function deliveryAuditInput(
+  emission: DecisionEmission,
+  envelope: ActionEnvelope | undefined,
+  payload: HookPayload | undefined,
+  environment: ReturnType<typeof hookEnvironment>,
+  started: number
+) {
+  return {
+    event: 'delivery' as const,
+    tool: envelope?.tool.name ?? 'unknown',
+    toolUseId: payload?.tool_use_id,
+    sessionId: payload?.session_id,
+    agent: envelope?.agent.id ?? 'generic',
+    cwd: envelope?.action.cwd ?? environment.cwd,
+    actionDigest: envelope ? digestAction(envelope) : digestValue({ error: emission.reason }),
+    actionPreview: '',
+    decision: 'DELIVERY_FAILED',
+    effect: emission.emittedEffect,
+    engineEffect: emission.engineEffect,
+    emittedEffect: emission.emittedEffect,
+    ruleId: emission.ruleId,
+    reason: emission.reason,
+    deliveryError: emission.deliveryError,
+    latencyMs: round(performance.now() - started),
+  };
+}
+
+async function runPost(): Promise<void> {
   const started = performance.now();
   const environment = hookEnvironment();
   try {
@@ -149,7 +226,15 @@ function runPost(): void {
     environment.cwd = payloadCwd(payload, environment);
     const envelope = buildEnvelope(payload, environment);
     const prior = payload.tool_use_id ? findDecisionByToolUseId(environment.auditPath, payload.tool_use_id) : null;
-    const unexpected = prior?.effect === 'deny';
+    const actionDigest = digestAction(envelope);
+    const mismatch = Boolean(
+      prior &&
+      (prior.tool !== envelope.tool.name ||
+        prior.sessionId !== payload.session_id ||
+        prior.actionDigest !== actionDigest)
+    );
+    const unexpected = !mismatch && prior?.effect === 'deny';
+    const outcome = toolOutcome(payload.tool_response);
     appendAudit(
       {
         event: 'tool.completed',
@@ -158,29 +243,72 @@ function runPost(): void {
         sessionId: payload.session_id,
         agent: envelope.agent.id,
         cwd: envelope.action.cwd ?? environment.cwd,
-        actionDigest: digestAction(envelope),
+        actionDigest,
         actionPreview: redactPreview(envelope.action.command ?? envelope.action.path ?? envelope.tool.name),
-        decision: unexpected ? 'unexpected-after-deny' : prior ? 'observed' : 'unlinked',
-        effect: unexpected ? 'deny' : prior?.effect,
-        ruleId: unexpected ? 'audit.post-after-deny' : prior?.ruleId ?? 'audit.unlinked-post',
-        reason: unexpected
-          ? 'Tool ran after a DENY decision; investigate the client or hook installation'
-          : prior
-            ? `PostToolUse observed after ${prior.effect?.toUpperCase() ?? 'UNKNOWN'} decision`
-            : 'No matching PreToolUse decision in the local WAL',
+        decision: mismatch ? 'mismatch' : unexpected ? 'unexpected-after-deny' : prior ? 'observed' : 'unlinked',
+        effect: mismatch || unexpected ? 'deny' : prior?.effect,
+        ruleId: mismatch ? 'audit.post-mismatch' : unexpected ? 'audit.post-after-deny' : prior?.ruleId ?? 'audit.unlinked-post',
+        reason: mismatch
+          ? 'PostToolUse tool, session, or actionDigest does not match the PreToolUse decision'
+          : unexpected
+            ? 'Tool ran after a DENY decision; investigate the client or hook installation'
+            : prior
+              ? `PostToolUse observed after ${prior.effect?.toUpperCase() ?? 'UNKNOWN'} decision`
+              : 'No matching PreToolUse decision in the local WAL',
         policyVersion: prior?.policyVersion,
         policySource: prior?.policySource,
         policyHash: prior?.policyHash,
         latencyMs: round(performance.now() - started),
         responseDigest: digestValue(payload.tool_response ?? null),
+        outcome: outcome.outcome,
+        outcomeDetail: outcome.detail,
+        preActionDigest: prior?.actionDigest,
       },
       environment
     );
+    if (environment.eagerFlush && environment.apiUrl) {
+      await flushAudit(environment, environment.apiUrl, environment.apiKey, {
+        timeoutMs: environment.flushTimeoutMs,
+      });
+    }
     process.exit(0);
   } catch (error) {
     writeStderr(`reins-hook post failed (fail-closed): ${message(error)}\n`);
     process.exit(2);
   }
+}
+
+function toolOutcome(response: unknown): { outcome: 'success' | 'failure' | 'unknown'; detail: string } {
+  if (!response || typeof response !== 'object' || Array.isArray(response)) {
+    return { outcome: 'unknown', detail: 'No structured tool outcome' };
+  }
+  const record = response as Record<string, unknown>;
+  const signals: Array<'success' | 'failure'> = [];
+  let detail = '';
+  if (record.error !== undefined && record.error !== null && record.error !== false && record.error !== '') {
+    signals.push('failure');
+    detail = 'tool_response.error is present';
+  }
+  if (typeof record.is_error === 'boolean') {
+    signals.push(record.is_error ? 'failure' : 'success');
+    detail ||= `is_error=${record.is_error}`;
+  }
+  if (typeof record.success === 'boolean') signals.push(record.success ? 'success' : 'failure');
+  if (typeof record.ok === 'boolean') signals.push(record.ok ? 'success' : 'failure');
+  const exitCode = record.exit_code ?? record.exitCode;
+  if (typeof exitCode === 'number' && Number.isFinite(exitCode)) {
+    signals.push(exitCode === 0 ? 'success' : 'failure');
+    detail ||= `exit_code=${exitCode}`;
+  }
+  if (typeof record.status === 'string') {
+    if (/^(?:error|failed|failure|cancelled|canceled|timeout)$/i.test(record.status)) signals.push('failure');
+    if (/^(?:ok|success|succeeded|completed|done)$/i.test(record.status)) signals.push('success');
+    detail ||= `status=${record.status}`;
+  }
+  if (signals.length === 0 || (signals.includes('success') && signals.includes('failure'))) {
+    return { outcome: 'unknown', detail: detail || 'Ambiguous tool outcome' };
+  }
+  return { outcome: signals[0], detail: detail || (signals[0] === 'success' ? 'Successful tool response' : 'Failed tool response') };
 }
 
 function runPolicy(args: string[]): void {
@@ -195,6 +323,8 @@ function runPolicy(args: string[]): void {
       const protectedPaths = flagValues(args, '--protected');
       const forced = args.includes('--force');
       const result = initPolicy(environment, { force: forced, protectedPaths });
+      const acl = hardenWindowsAcl([environment.reinsHome, result.path]);
+      if (!acl.ok) throw new Error(`could not harden Windows ACLs: ${acl.errors.join('; ')}`);
       writeStdout(
         `${result.created ? 'created' : 'already valid'}: ${result.path}\n` +
           `version=${result.policy.version} hash=${result.policy.hash}\n`
@@ -239,7 +369,7 @@ async function runAudit(args: string[]): Promise<void> {
   }
   if (subcommand === 'verify') {
     const explicit = flagValue(args, '--path');
-    const result = verifyAuditFile(explicit ? path.resolve(explicit) : environment.auditPath);
+    const result = verifyAuditFile(explicit ? path.resolve(explicit) : environment.auditPath, readAuditAnchor(environment));
     if (result.ok) {
       writeStdout(`audit OK: entries=${result.entries} lastSeq=${result.lastSeq} lastHash=${result.lastHash}\n`);
       process.exit(0);
@@ -280,7 +410,7 @@ async function runFlush(args: string[]): Promise<void> {
 function runInstall(args: string[]): void {
   try {
     const settingsPath = flagValue(args, '--settings');
-    const scope = args.includes('--global') ? 'global' : 'project';
+    const scope = args.includes('--global') || args.includes('--user') ? 'user' : 'project';
     const print = args.includes('--print');
     const result = installHook({ scope, settingsPath, print });
     if (print) {
@@ -299,15 +429,35 @@ function runInstall(args: string[]): void {
       );
       process.exit(0);
     }
+    const environment = hookEnvironment();
+    const acl = hardenWindowsAcl(
+      [result.settingsPath, ...environment.protectedStatePaths].filter((candidate) => fs.existsSync(candidate))
+    );
+    if (!acl.ok) throw new Error(`could not harden Windows ACLs: ${acl.errors.join('; ')}`);
     writeStdout(`installed Reins hooks in ${result.settingsPath}\n`);
     writeStdout(`  PreToolUse:  ${result.preCommand}\n`);
     writeStdout(`  PostToolUse: ${result.postCommand}\n`);
-    const environment = hookEnvironment();
     writeStdout(`\nNext:\n  reins-hook policy init\n  reins-hook policy verify\n  reins-hook audit verify\n`);
     writeStdout(`Policy path: ${environment.policyPath}\n`);
     process.exit(0);
   } catch (error) {
     writeStderr(`reins-hook install failed: ${message(error)}\n`);
+    process.exit(2);
+  }
+}
+
+function runUninstall(args: string[]): void {
+  try {
+    const settingsPath = flagValue(args, '--settings');
+    const scope = args.includes('--global') || args.includes('--user') ? 'user' : 'project';
+    const result = uninstallHook({ scope, settingsPath });
+    writeStdout(
+      `${result.written ? 'removed' : 'no Reins entries found'}: ${result.settingsPath}\n` +
+        `PreToolUse removed=${result.removedPre} PostToolUse removed=${result.removedPost}\n`
+    );
+    process.exit(0);
+  } catch (error) {
+    writeStderr(`reins-hook uninstall failed: ${message(error)}\n`);
     process.exit(2);
   }
 }
@@ -318,7 +468,8 @@ function printHelp(exitCode = 0): void {
 Usage:
   reins-hook [pre]                 Evaluate a PreToolUse payload from stdin
   reins-hook post                  Record a PostToolUse observation
-  reins-hook install [--global]    Install PreToolUse/PostToolUse into .claude/settings.json
+  reins-hook install [--user]      Install PreToolUse/PostToolUse into .claude/settings.json
+  reins-hook uninstall [--user]    Remove only Reins hook entries
   reins-hook policy init|verify|show|path
   reins-hook audit verify|tail|path
   reins-hook flush --url URL [--key KEY]

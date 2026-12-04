@@ -1,34 +1,38 @@
 {
   "package": "@reins/policy-engine",
-  "sourceCommit": "c5222b4e39053451ed22f2e464e2b11561ad410d",
+  "sourceCommit": "484244559a0d5a6b6824539ae863d76c227e1547",
   "files": [
     {
       "path": "canonical.ts",
-      "sha256": "8f15487324f80a5dfa64eb06b686bc92b08a3725e1b5c5a1ba9c887bbc20ee35"
+      "sha256": "6fd9a7c46695b90280c6dd5c8361db0471f9c085ed56a24550b947d8fdbcf309"
     },
     {
       "path": "engine.ts",
-      "sha256": "de4245a4b30f1c961fcee9e3e367e2662545364ecbc8c034a899b9c4c120490c"
+      "sha256": "441bb03f0211c2ed60d8ff4fc1ed90010dedd9b808a0cc22550a4f2892967c53"
     },
     {
       "path": "index.ts",
-      "sha256": "da8ab4adcb0b3fdfdb721dd845bb1cd7228e1f12015d901832ca8b0f9fa3e845"
+      "sha256": "b189cb50bb59cdcd56788d6ab878611ca58dafb2e4cb7899c1b076cf77b5e51c"
     },
     {
       "path": "paths.ts",
-      "sha256": "28219587ea5524d82f39cea0daae207676f38babc04196998703a91de7160439"
+      "sha256": "67ca11dfe1c2120c7377bfa4b1e4e14e6ce0b3f2b9875c902ad53812a799165e"
     },
     {
       "path": "policy.ts",
-      "sha256": "c864fd22f226e1cf6a4676d3590e8594404716da0ec0b0114abbcf4edc54a178"
+      "sha256": "8ed67b0b2cb70f1eebd17a67969974b64905d42f0b4076111a2f6121b9f196f2"
     },
     {
       "path": "shell.ts",
-      "sha256": "60bad02a6258d890faae49864192edf6656655883214fe052ca56654a5c95ec9"
+      "sha256": "fe884bbd4b73185f2a2f3f44ffe5503dbe1f8d64810f6fe883d127ded5c5e351"
+    },
+    {
+      "path": "signatures.ts",
+      "sha256": "ba814fb1dddd81abec72994954945d488108f953708668c48cf336da4434d962"
     },
     {
       "path": "types.ts",
-      "sha256": "8d3a6f6b4601302a4c1a1f2a272bab3ccc70e968c9208a9f4b48d67d90b48254"
+      "sha256": "dc114298df78683989e048bc9e5c3c90ac233c4e6e6861b559679a275321184b"
     }
   ]
 }

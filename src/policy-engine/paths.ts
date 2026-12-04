@@ -1,6 +1,7 @@
 // GENERATED from reins-platform/packages/policy-engine/src/paths.ts
 // Do not edit here. Run: npm run sync:policy-engine
 
+import fs from 'node:fs';
 import path from 'node:path';
 import type { EvaluationContext } from './types.js';
 
@@ -75,15 +76,83 @@ export function expandHome(raw: string, homeDir: string): string {
   return value;
 }
 
+export function expandEnvironment(raw: string, ctx: EvaluationContext): string {
+  const env = ctx.env ?? process.env;
+  const lookup = (name: string): string | undefined => {
+    const direct = env[name];
+    if (direct) return direct;
+    const upper = Object.keys(env).find((key) => key.toUpperCase() === name.toUpperCase());
+    if (upper && env[upper]) return env[upper];
+    if (name.toUpperCase() === 'HOME' || name.toUpperCase() === 'USERPROFILE') return ctx.homeDir;
+    return undefined;
+  };
+  const expand = (name: string, original: string): string => lookup(name) ?? original;
+  return raw
+    .trim()
+    .replace(/^%([^%]+)%(?=[\\/]|$)/, (whole, name: string) => expand(name, whole))
+    .replace(/^\$env:([A-Za-z_]\w*)(?=[\\/]|$)/i, (whole, name: string) => expand(name, whole))
+    .replace(/^\$\{([A-Za-z_]\w*)\}(?=[\\/]|$)/, (whole, name: string) => expand(name, whole))
+    .replace(/^\$([A-Za-z_]\w*)(?=[\\/]|$)/, (whole, name: string) => expand(name, whole));
+}
+
+export function hasUnexpandedEnvironmentVariable(value: string): boolean {
+  return /^(?:%[^%]+%|\$env:[A-Za-z_]\w*|\$\{?[A-Za-z_]\w*)(?:[\\/]|$)/i.test(value.trim());
+}
+
 export function resolveActionPath(
   raw: string,
   ctx: EvaluationContext,
   base?: string
 ): string {
-  const expanded = expandHome(raw, ctx.homeDir);
+  const expanded = expandHome(expandEnvironment(raw, ctx), ctx.homeDir);
   const api = pathApi(ctx);
   const cwd = base ?? ctx.cwd;
-  return api.resolve(cwd, expanded);
+  return canonicalizePath(api.resolve(cwd, expanded), ctx);
+}
+
+/**
+ * Resolve symlinks, junctions, UNC aliases and Windows 8.3 names. For a new
+ * file, canonicalize the nearest existing ancestor and append the missing
+ * components. If no ancestor can be resolved, retain the lexical absolute path.
+ */
+export function canonicalizePath(value: string, ctx: EvaluationContext): string {
+  const api = pathApi(ctx);
+  const absolute = api.resolve(value);
+  // Tests may evaluate another OS's path syntax on the current host.
+  if (ctx.platform && ctx.platform !== process.platform) return normalizePath(absolute, ctx);
+
+  const suffix: string[] = [];
+  let current = absolute;
+  for (let depth = 0; depth < 256; depth++) {
+    try {
+      const real = stripWindowsDevicePrefix(fs.realpathSync.native(current));
+      let result = real;
+      for (let index = suffix.length - 1; index >= 0; index--) {
+        result = api.join(result, suffix[index]);
+      }
+      return normalizePath(result, ctx);
+    } catch {
+      // The component does not exist yet; walk to its parent.
+    }
+    const parent = api.dirname(current);
+    if (parent === current) break;
+    suffix.push(api.basename(current));
+    current = parent;
+  }
+  return normalizePath(absolute, ctx);
+}
+
+function stripWindowsDevicePrefix(value: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(value)) return `\\\\${value.slice(8)}`;
+  if (/^\\\\\?\\[a-z]:/i.test(value)) return value.slice(4);
+  return value;
+}
+
+export function protectedStatePath(value: string, ctx: EvaluationContext): string | null {
+  for (const root of ctx.protectedStatePaths ?? []) {
+    if (isInsidePath(root, value, ctx)) return root;
+  }
+  return null;
 }
 
 export function normalizePath(value: string, ctx: Pick<EvaluationContext, 'platform'>): string {
@@ -93,14 +162,20 @@ export function normalizePath(value: string, ctx: Pick<EvaluationContext, 'platf
   return normalized.replace(/[\\/]+$/, '') || api.sep;
 }
 
-export function samePath(a: string, b: string, ctx: Pick<EvaluationContext, 'platform'>): boolean {
-  return normalizePath(a, ctx) === normalizePath(b, ctx);
+function comparisonPath(value: string, ctx: EvaluationContext): string {
+  const api = pathApi(ctx);
+  const expanded = expandHome(expandEnvironment(value, ctx), ctx.homeDir);
+  return canonicalizePath(api.resolve(ctx.cwd, expanded), ctx);
 }
 
-export function isInsidePath(parent: string, child: string, ctx: Pick<EvaluationContext, 'platform'>): boolean {
+export function samePath(a: string, b: string, ctx: EvaluationContext): boolean {
+  return comparisonPath(a, ctx) === comparisonPath(b, ctx);
+}
+
+export function isInsidePath(parent: string, child: string, ctx: EvaluationContext): boolean {
   const api = pathApi(ctx);
-  const p = normalizePath(parent, ctx);
-  const c = normalizePath(child, ctx);
+  const p = comparisonPath(parent, ctx);
+  const c = comparisonPath(child, ctx);
   return c === p || c.startsWith(p.endsWith(api.sep) ? p : p + api.sep);
 }
 
@@ -117,8 +192,8 @@ export function isGlobRoot(value: string): boolean {
   return /^[\\/]+\*+$/.test(value.trim()) || /^[a-z]:[\\/]\*+$/i.test(value.trim());
 }
 
-export function isSystemPath(value: string, ctx: Pick<EvaluationContext, 'platform'>): boolean {
-  const normalized = normalizePath(value, ctx);
+export function isSystemPath(value: string, ctx: EvaluationContext): boolean {
+  const normalized = comparisonPath(value, ctx);
   if (isWindowsPlatform(ctx)) {
     return [
       'c:\\windows',
@@ -173,16 +248,18 @@ export function isSystemPath(value: string, ctx: Pick<EvaluationContext, 'platfo
 }
 
 export function isTempPath(value: string, ctx: EvaluationContext): boolean {
-  const normalized = normalizePath(value, ctx);
+  const normalized = comparisonPath(value, ctx);
   const tempRoots = new Set<string>();
   const api = pathApi(ctx);
-  tempRoots.add(normalizePath(api.join(ctx.homeDir, 'AppData', 'Local', 'Temp'), ctx));
-  tempRoots.add(normalizePath('/tmp', ctx));
-  tempRoots.add(normalizePath('/var/tmp', ctx));
-  tempRoots.add(normalizePath('/private/tmp', ctx));
+  tempRoots.add(comparisonPath(api.join(ctx.homeDir, 'AppData', 'Local', 'Temp'), ctx));
+  tempRoots.add(comparisonPath('/tmp', ctx));
+  tempRoots.add(comparisonPath('/var/tmp', ctx));
+  tempRoots.add(comparisonPath('/private/tmp', ctx));
   // macOS per-user temporary directories.
-  tempRoots.add(normalizePath('/var/folders', ctx));
-  tempRoots.add(normalizePath('/private/var/folders', ctx));
+  tempRoots.add(comparisonPath('/var/folders', ctx));
+  tempRoots.add(comparisonPath('/private/var/folders', ctx));
+  const envTemp = (ctx.env ?? process.env).TEMP ?? (ctx.env ?? process.env).TMPDIR;
+  if (envTemp) tempRoots.add(comparisonPath(envTemp, ctx));
   for (const root of tempRoots) {
     if (normalized === root || normalized.startsWith(root + api.sep)) return true;
   }
