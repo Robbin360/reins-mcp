@@ -29,6 +29,7 @@ function fixture(t) {
   const localHeadPath = path.join(reinsHome, 'audit', 'local-head.json');
   const cursorPath = path.join(reinsHome, 'audit', 'flush-cursor.json');
   const workerLockPath = path.join(reinsHome, 'audit', 'flush-worker.lock');
+  const auditConflictPath = path.join(reinsHome, 'audit', 'delivery-conflict.json');
   const installationIdPath = path.join(reinsHome, 'installation-id');
   fs.mkdirSync(project, { recursive: true });
   fs.mkdirSync(path.dirname(auditPath), { recursive: true });
@@ -60,7 +61,7 @@ function fixture(t) {
   });
   return {
     root, home, project, reinsHome, policyPath, policyStatePath, auditPath, anchorPath,
-    localHeadPath, cursorPath, workerLockPath, installationIdPath, policy, policyKeys, auditKeys, env,
+    localHeadPath, cursorPath, workerLockPath, auditConflictPath, installationIdPath, policy, policyKeys, auditKeys, env,
   };
 }
 
@@ -305,6 +306,32 @@ test('append remains O(1) at 6 and 5000 entries', async (t) => {
   assert.ok(largeP50 <= smallP50 * 6 + 50, `append grew with WAL size: ${JSON.stringify(metrics)}`);
   const verify = await run(f, ['audit', 'verify']);
   assert.equal(verify.exit, 0, verify.stderr);
+});
+
+test('409 is non-retryable: background delivery halts visibly and does not advance the cursor', async (t) => {
+  const f = fixture(t);
+  appendMany(f, 2);
+  let requests = 0;
+  const srv = await server(f, (_payload, response) => {
+    requests++;
+    response.writeHead(409, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ error: 'installationId+seq already exists with a different hash', acceptedSeq: 0 }));
+  });
+  try {
+    const first = await run(f, ['flush', '--background', '--url', srv.url]);
+    assert.equal(first.exit, 2);
+    assert.match(first.stderr, /conflict|manual resolution/);
+    assert.equal(requests, 1);
+    assert.ok(fs.existsSync(f.auditConflictPath), `first=${JSON.stringify(first)} audits=${JSON.stringify(audits(f).map((entry) => entry.ruleId))}`);
+    assert.equal(audits(f).at(-1).ruleId, 'audit.delivery-conflict');
+
+    const second = await run(f, ['flush', '--background', '--url', srv.url]);
+    assert.equal(second.exit, 0);
+    assert.equal(requests, 1, 'conflict marker must stop new workers');
+    assert.equal(fs.existsSync(f.cursorPath), false, 'cursor must not advance on conflict');
+  } finally {
+    await srv.close();
+  }
 });
 
 test('520-entry backlog resumes in order and preserves historical timestamps', async (t) => {

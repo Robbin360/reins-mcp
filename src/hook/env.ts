@@ -11,6 +11,7 @@ export interface HookEnvironment {
   auditAnchorPath: string;
   localHeadPath: string;
   workerLockPath: string;
+  auditConflictPath: string;
   installationIdPath: string;
   protectedStatePaths: string[];
   platform: NodeJS.Platform;
@@ -58,6 +59,7 @@ export function hookEnvironment(
   const auditAnchorPath = path.join(reinsHome, 'audit', 'server-anchor.json');
   const localHeadPath = path.join(reinsHome, 'audit', 'local-head.json');
   const workerLockPath = path.join(reinsHome, 'audit', 'flush-worker.lock');
+  const auditConflictPath = path.join(reinsHome, 'audit', 'delivery-conflict.json');
   const installationIdPath = path.join(reinsHome, 'installation-id');
   const strict =
     env.REINS_ENV === 'production' ||
@@ -81,6 +83,7 @@ export function hookEnvironment(
     auditAnchorPath,
     localHeadPath,
     workerLockPath,
+    auditConflictPath,
     installationIdPath,
     protectedStatePaths: [
       reinsHome,
@@ -91,6 +94,7 @@ export function hookEnvironment(
       auditAnchorPath,
       localHeadPath,
       workerLockPath,
+      auditConflictPath,
       installationIdPath,
     ],
     platform: process.platform,

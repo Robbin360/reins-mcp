@@ -148,6 +148,12 @@ if (!duplicate.ok || !verifySignedDocument(duplicateBody.checkpoint, loadTrustSt
   console.error(`idempotent replay failed: HTTP ${duplicate.status} ${JSON.stringify(duplicateBody)}`);
   process.exit(1);
 }
+const invalidUuid = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/audit/ingest`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+  body: JSON.stringify({ entries: [{ ...entries[0], installationId: 'not-a-uuid' }] }),
+});
+const invalidUuidBody = await invalidUuid.json();
 const conflict = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/audit/ingest`, {
   method: 'POST',
   headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
@@ -163,6 +169,7 @@ const result = {
   orderValid: JSON.stringify(requests.map(({ first, last }) => [first, last])) === JSON.stringify([[1, 100], [101, 200], [101, 200], [201, 300], [301, 400], [401, 500], [501, 520]]),
   timestampsPreserved: false,
   duplicate: { status: duplicate.status, acceptedSeq: duplicateBody.acceptedSeq, checkpointValid: true },
+  invalidUuid: { status: invalidUuid.status, body: invalidUuidBody },
   conflictingHash: { status: conflict.status, body: await conflict.json() },
   anchor: anchor ? { seq: anchor.seq, hash: anchor.hash, keyId: anchor.keyId } : null,
   walRetained: readAuditEntries(auditPath).length === 520,
@@ -180,6 +187,7 @@ if (
   resumed.exit !== 0 ||
   drained.exit !== 0 ||
   conflict.status !== 409 ||
+  invalidUuid.status !== 400 ||
   !result.orderValid ||
   !result.timestampsPreserved ||
   anchor?.seq !== 520

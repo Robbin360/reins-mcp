@@ -10,6 +10,13 @@ import { hardenWindowsAcl } from './acl.js';
 export const AUDIT_SCHEMA = 'reins.audit.v1';
 export const GENESIS_HASH = 'GENESIS';
 
+export class NonRetryableAuditError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableAuditError';
+  }
+}
+
 export type AuditEvent = 'decision' | 'tool.completed' | 'delivery';
 
 export interface AuditCheckpoint {
@@ -423,7 +430,13 @@ export async function flushAudit(
       signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
     });
     if (!response.ok) {
-      throw new Error(`audit ingest failed with HTTP ${response.status}; ${allEntries.length - sent} entries remain in the WAL`);
+      const detail = await response.text().catch(() => '');
+      if (response.status === 409) {
+        throw new NonRetryableAuditError(
+          `audit ingest conflict at seq ${batch[0].seq}: ${detail || 'same installationId+seq with a different hash'}; manual resolution required`
+        );
+      }
+      throw new Error(`audit ingest failed with HTTP ${response.status}; ${allEntries.length - sent} entries remain in the WAL (${detail})`);
     }
     const payload = (await response.json()) as { acceptedSeq?: unknown; lastSeq?: unknown; checkpoint?: unknown };
     const acceptedSeq = typeof payload.acceptedSeq === 'number' ? payload.acceptedSeq : typeof payload.lastSeq === 'number' ? payload.lastSeq : null;
