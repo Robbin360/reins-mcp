@@ -14,6 +14,7 @@ import {
   signPolicyV2,
 } from '../../build/policy-engine/index.js';
 import { appendAudit, readLocalHead, withFinalEffects } from '../../build/hook/audit.js';
+import { startAsyncFlush } from '../../build/hook/delivery.js';
 
 const HOOK = path.resolve('build/bin/reins-hook.js');
 
@@ -179,6 +180,47 @@ function appendMany(f, count, start = 1, onDuration) {
     if (onDuration) onDuration(performance.now() - started, index);
   }
 }
+
+test('install prepares an empty WAL and genesis HWM idempotently', async (t) => {
+  const f = fixture(t);
+  const settingsPath = path.join(f.project, '.claude', 'settings.json');
+  const installed = await run(f, ['install', '--settings', settingsPath]);
+  assert.equal(installed.exit, 0, installed.stderr);
+  assert.equal(fs.statSync(f.auditPath).size, 0);
+  const head = readLocalHead(appendEnvironment(f));
+  assert.equal(head.seq, 0);
+  assert.equal(head.hash, 'GENESIS');
+  const first = await pre(f);
+  assert.equal(first.exit, 0, first.stderr);
+  const before = fs.readFileSync(f.auditPath);
+  const second = await run(f, ['install', '--settings', settingsPath]);
+  assert.equal(second.exit, 0, second.stderr);
+  assert.deepEqual(fs.readFileSync(f.auditPath), before);
+});
+
+test('async starts one worker for backlog, not a new Node process per action', async (t) => {
+  const f = fixture(t);
+  appendMany(f, 1);
+  const srv = await server(f, (payload, response, fixture) => {
+    const entry = payload.entries.at(-1);
+    setTimeout(() => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ acceptedSeq: entry.seq, checkpoint: checkpoint(fixture, entry) }));
+    }, 200);
+  });
+  const previousEnv = { ...process.env };
+  Object.assign(process.env, f.env);
+  try {
+    const environment = { ...appendEnvironment(f), asyncFlush: true, apiUrl: srv.url };
+    assert.equal(startAsyncFlush(environment), 'started');
+    assert.equal(startAsyncFlush(environment), 'active');
+    await waitFor(() => !fs.existsSync(f.workerLockPath));
+    assert.equal(startAsyncFlush(environment), 'idle');
+  } finally {
+    process.env = previousEnv;
+    await srv.close();
+  }
+});
 
 test('async delivery does not deny or wait for a dead server; WAL retains finalEffect ALLOW', async (t) => {
   const f = fixture(t);

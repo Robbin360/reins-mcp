@@ -54,7 +54,7 @@ node build/bin/reins-hook.js policy init
 node build/bin/reins-hook.js policy verify
 ```
 
-The installer merges into an existing `settings.json`, preserves unrelated hooks, and is idempotent. It writes `--client claude-code` explicitly into both commands. `--global` remains an alias for `--user`; neither installs a system-wide hook. `--settings <path>` targets a custom file and `--print` shows the commands without writing. `reins-hook uninstall [--user]` removes only Reins entries and preserves every unrelated hook. Windows installation/state creation applies explicit user/SYSTEM ACLs with `icacls`; POSIX files/directories use `0600`/`0700`.
+The installer merges into an existing `settings.json`, preserves unrelated hooks, and is idempotent. It writes `--client claude-code` explicitly into both commands. It also creates the audit directory, an empty WAL, the installation ID, and a genesis high-water mark once, so the first real tool call does not pay ACL setup. `--global` remains an alias for `--user`; neither installs a system-wide hook. `--settings <path>` targets a custom file and `--print` shows the commands without writing. `reins-hook uninstall [--user]` removes only Reins entries and preserves every unrelated hook. Windows installation/state creation applies explicit user/SYSTEM ACLs with `icacls`; POSIX files/directories use `0600`/`0700`.
 
 ### Local policy
 
@@ -109,7 +109,7 @@ reins-hook flush --url https://reins-api.onrender.com --key <tenant-key>
 # or REINS_API_URL / REINS_API_KEY
 ```
 
-Flush is **never destructive**. With `REINS_API_URL` configured, the default is **asynchronous delivery**: the local decision does not wait for the network. A detached worker retries with exponential backoff and preserves the backlog. Delivery failure is recorded as `audit.delivery-failed` without changing the action's `finalEffect`.
+Flush is **never destructive**. With `REINS_API_URL` configured, the default is **asynchronous delivery**: the local decision does not wait for the network. A detached worker retries with exponential backoff and preserves the backlog. The parent acquires the worker lock before spawning, so an active worker is reused instead of starting one Node process per action; the worker also drains entries appended while it is running. Delivery failure is recorded as `audit.delivery-failed` without changing the action's `finalEffect`.
 
 `REINS_EAGER_FLUSH=1`, `REINS_COMPLIANCE=1`, or `REINS_MODE=compliance` selects blocking delivery. In that mode a delivery/checkpoint failure denies with `audit.eager-flush-failed`. Policy failures (signature, TTL, rollback), WAL write failures, HWM mismatches, and `audit.buffer-full` always deny independently of the delivery mode.
 
@@ -117,20 +117,23 @@ The ingest response must include a checkpoint with `schema=reins.audit-checkpoin
 
 ## Offline behavior and operational limits
 
-Measured on Windows 11, Node v22.23.5, end-to-end process latency (n=8 for local/async, n=3 for eager):
+Measured on Windows 11, Node v22.23.5, end-to-end process latency with **n=100 per mode**. Async timing is hook EXIT, not worker completion:
 
-| Mode | Network behavior | Decision | p50 | p95 / max |
-|---|---|---|---:|---:|
-| Local, no API | No network | ALLOW, WAL buffered | **287.36 ms** | 1210.25 ms max |
-| Async, API unreachable | Does not wait for timeout; worker retries | ALLOW, `finalEffect=allow` | **437.22 ms** | 472.26 ms |
-| Async, API online | Decision returns; checkpoint completes in background | ALLOW | **464.75 ms** | 809.60 ms max |
-| Eager/compliance, API unreachable | Waits for the 1500 ms timeout | DENY `audit.eager-flush-failed` | **1925.62 ms** | 2268.39 ms max |
+| Mode | Network behavior | Decision | min | p50 | p95 | max |
+|---|---|---|---:|---:|---:|---:|
+| Local, no API | No network | 100/100 ALLOW | 263.64 ms | **278.63 ms** | **325.35 ms** | 1317.99 ms |
+| Async, API online | One active worker drains the backlog | 100/100 ALLOW | 257.48 ms | **296.28 ms** | **685.09 ms** | 1335.84 ms |
+| Eager/compliance, API online | Waits for each signed checkpoint | 100/100 ALLOW | 1091.56 ms | **1158.70 ms** | **1920.21 ms** | 4153.78 ms |
+
+A separate first-action measurement showed **1311.98 ms before layout preparation** versus **276.03 ms after `install` created the WAL, installation ID, and genesis HWM. The one-time `install` itself took 2338.43 ms and is idempotent.
 
 Async durability means the decision is durable locally, not that the server has already acknowledged it. Use eager/compliance when remote acknowledgement must gate execution.
 
 Backlog is capped with `REINS_AUDIT_MAX_ENTRIES` (50,000 by default) and `REINS_AUDIT_MAX_BYTES` (64 MiB by default). Exceeding either limit denies with `audit.buffer-full`; pending entries are never deleted or rotated before acknowledgement. Set a cap to `0` only if unbounded growth is an explicit choice.
 
-Append is O(1) against the local high-water mark. An in-process benchmark including WAL `fsync` and HWM update measured p50 **22.67 ms with 6 entries** and **26.56 ms with 5000 entries**. Full-chain verification is intentionally separate (`audit verify`/flush).
+Append is O(1) against the local high-water mark. An in-process benchmark including WAL `fsync` and HWM update measured p50 **21.71 ms with 6 entries** and **21.95 ms with 5000 entries**. Full-chain verification is intentionally separate (`audit verify`/flush).
+
+**Measurement limitation:** a narrow Windows Defender `ExclusionPath` test could not be applied (`0xc0000142`, insufficient privileges). Therefore the AV contribution to cold-start latency is not isolated. Precreating the WAL avoided `icacls` and reduced first-run latency from ~1.5 s to ~0.7 s; moving all layout creation into `install` reduced it to ~0.28 s, while large-WAL append remained flat.
 
 Production requires a signed checkpoint before the first ALLOW or ASK. Production also needs policy renewal **at least every 24 hours** (or sooner with a shorter TTL). Timestamp validation tolerates **5 minutes** of clock skew; a clock behind the signer by more than that rejects `issuedAt`/`notBefore` as future.
 

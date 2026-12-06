@@ -2,18 +2,23 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { appendAudit, flushAudit, NonRetryableAuditError, type FlushResult } from './audit.js';
+import { appendAudit, flushAudit, hasPendingAudit, NonRetryableAuditError, type FlushResult } from './audit.js';
 import type { HookEnvironment } from './env.js';
 
-export function startAsyncFlush(environment: HookEnvironment): void {
-  if (!environment.asyncFlush || !environment.apiUrl) return;
-  if (environment.auditConflictPath && fs.existsSync(environment.auditConflictPath)) return;
+export type AsyncFlushStart = 'started' | 'active' | 'idle' | 'disabled';
+
+export function startAsyncFlush(environment: HookEnvironment): AsyncFlushStart {
+  if (!environment.asyncFlush || !environment.apiUrl) return 'disabled';
+  if (environment.auditConflictPath && fs.existsSync(environment.auditConflictPath)) return 'disabled';
+  if (workerIsActive(environment.workerLockPath)) return 'active';
+  if (!hasPendingAudit(environment)) return 'idle';
+  if (!acquireWorkerLock(environment.workerLockPath)) return 'active';
   try {
     const moduleDir = path.dirname(fileURLToPath(import.meta.url));
     const bin = path.resolve(moduleDir, '..', 'bin', 'reins-hook.js');
     const child = spawn(
       process.execPath,
-      [bin, 'flush', '--background', '--url', environment.apiUrl],
+      [bin, 'flush', '--background', '--worker-lock-held', '--url', environment.apiUrl],
       {
         cwd: environment.cwd,
         env: process.env,
@@ -22,20 +27,46 @@ export function startAsyncFlush(environment: HookEnvironment): void {
         windowsHide: true,
       }
     );
-    child.on('error', (error) => recordAsyncFailure(environment, error));
+    child.on('error', (error) => {
+      releaseWorkerLock(environment.workerLockPath);
+      recordAsyncFailure(environment, error);
+    });
     child.unref();
+    return 'started';
   } catch (error) {
+    releaseWorkerLock(environment.workerLockPath);
     recordAsyncFailure(environment, error);
+    return 'disabled';
+  }
+}
+
+function releaseWorkerLock(lockPath: string): void {
+  try {
+    fs.rmdirSync(lockPath);
+  } catch {
+    // A stale lock can be reclaimed by the next worker.
+  }
+}
+
+function workerIsActive(lockPath: string): boolean {
+  try {
+    return Date.now() - fs.statSync(lockPath).mtimeMs <= 60_000;
+  } catch {
+    return false;
   }
 }
 
 export async function runBackgroundFlush(
   environment: HookEnvironment,
   baseUrl: string,
-  apiKey?: string
+  apiKey?: string,
+  lockAlreadyHeld = false
 ): Promise<FlushResult | null> {
-  if (environment.auditConflictPath && fs.existsSync(environment.auditConflictPath)) return null;
-  const lock = acquireWorkerLock(environment.workerLockPath);
+  if (environment.auditConflictPath && fs.existsSync(environment.auditConflictPath)) {
+    if (lockAlreadyHeld) releaseWorkerLock(environment.workerLockPath);
+    return null;
+  }
+  const lock = lockAlreadyHeld || acquireWorkerLock(environment.workerLockPath);
   if (!lock) return null;
   try {
     return await flushWithRetry(environment, baseUrl, apiKey, environment.flushAttempts);
@@ -44,11 +75,7 @@ export async function runBackgroundFlush(
     recordAsyncFailure(environment, error);
     throw error;
   } finally {
-    try {
-      fs.rmdirSync(environment.workerLockPath);
-    } catch {
-      // A stale lock can be reclaimed by the next worker.
-    }
+    releaseWorkerLock(environment.workerLockPath);
   }
 }
 

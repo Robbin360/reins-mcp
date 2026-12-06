@@ -15,6 +15,7 @@ import {
   readAuditAnchor,
   readAuditEntries,
   readLocalHead,
+  prepareAuditLayout,
   verifyAuditFile,
   withFinalEffects,
 } from '../hook/audit.js';
@@ -426,7 +427,7 @@ async function runFlush(args: string[]): Promise<void> {
   try {
     const background = args.includes('--background');
     const result = background
-      ? await runBackgroundFlush(environment, baseUrl, apiKey)
+      ? await runBackgroundFlush(environment, baseUrl, apiKey, args.includes('--worker-lock-held'))
       : await flushAudit(environment, baseUrl, apiKey);
     if (!result) {
       writeStdout('audit flush worker already active; backlog retained\n');
@@ -464,6 +465,7 @@ function runInstall(args: string[]): void {
       process.exit(0);
     }
     const environment = hookEnvironment();
+    prepareAuditLayout(environment);
     const acl = hardenWindowsAcl(
       [result.settingsPath, ...environment.protectedStatePaths].filter((candidate) => fs.existsSync(candidate))
     );

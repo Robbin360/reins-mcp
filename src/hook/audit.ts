@@ -96,7 +96,9 @@ export function appendAudit(input: AuditInput, environment: HookEnvironment): Au
       throw new Error('audit.local-head-missing: WAL exists but its high-water mark is absent');
     }
     const last = readLastRecord(environment.auditPath);
-    if (localHead) {
+    if (localHead?.seq === 0) {
+      if (last) throw new Error('audit.local-head-mismatch: non-empty WAL has a genesis high-water mark');
+    } else if (localHead) {
       if (!last || last.seq !== localHead.seq || last.hash !== localHead.hash) {
         throw new Error(`audit.local-head-mismatch: WAL tail does not match local head seq ${localHead.seq}`);
       }
@@ -259,7 +261,12 @@ export function verifyAuditFile(
     }
   }
 
-  if (localHead) {
+  if (localHead?.seq === 0) {
+    if (result.entries !== 0 || result.lastHash !== GENESIS_HASH) {
+      result.ok = false;
+      result.errors.push('non-empty WAL has a genesis local high-water mark');
+    }
+  } else if (localHead) {
     if (result.lastSeq !== localHead.seq) {
       result.ok = false;
       result.errors.push(`audit WAL head seq ${result.lastSeq} does not match local high-water mark seq ${localHead.seq}`);
@@ -314,6 +321,36 @@ function writeAuditAnchor(environment: HookEnvironment, checkpoint: AuditCheckpo
   if (!acl.ok) throw new Error(`could not harden audit anchor ACL: ${acl.errors.join('; ')}`);
 }
 
+export function hasPendingAudit(environment: HookEnvironment): boolean {
+  const cursor = readCursor(environment.cursorPath);
+  const localHead = readLocalHead(environment);
+  if (!localHead) {
+    return fs.existsSync(environment.auditPath) && fs.statSync(environment.auditPath).size > 0;
+  }
+  return localHead.seq > cursor.lastSeq;
+}
+
+/** Create the WAL layout once during install, never on an existing non-empty WAL. */
+export function prepareAuditLayout(environment: HookEnvironment): void {
+  ensureAuditDirectory(environment, true);
+  if (fs.existsSync(environment.auditPath)) return;
+  const fd = fs.openSync(environment.auditPath, 'w', 0o600);
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const acl = hardenWindowsAcl([environment.auditPath]);
+  if (!acl.ok) throw new Error(`could not harden audit WAL ACL: ${acl.errors.join('; ')}`);
+  writeLocalHead(environment, {
+    schema: 'reins.audit-local-head.v1',
+    installationId: getInstallationId(environment),
+    seq: 0,
+    hash: GENESIS_HASH,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
 export function readLocalHead(environment: HookEnvironment): LocalAuditHead | null {
   const filePath = environment.localHeadPath ?? path.join(environment.reinsHome, 'audit', 'local-head.json');
   if (!fs.existsSync(filePath)) return null;
@@ -326,7 +363,7 @@ export function readLocalHead(environment: HookEnvironment): LocalAuditHead | nu
   if (
     parsed?.schema !== 'reins.audit-local-head.v1' ||
     typeof parsed.installationId !== 'string' ||
-    !Number.isSafeInteger(parsed.seq) || parsed.seq < 1 ||
+    !Number.isSafeInteger(parsed.seq) || parsed.seq < 0 ||
     typeof parsed.hash !== 'string' ||
     typeof parsed.updatedAt !== 'string'
   ) {
@@ -402,23 +439,35 @@ export async function flushAudit(
   apiKey?: string,
   options: { timeoutMs?: number } = {}
 ): Promise<FlushResult> {
-  const anchor = readAuditAnchor(environment);
-  const verification = verifyAuditFile(environment.auditPath, anchor, readLocalHead(environment));
+  const initial = withAuditLock(environment, () => {
+    const anchor = readAuditAnchor(environment);
+    const cursor = readCursor(environment.cursorPath);
+    return {
+      verification: verifyAuditFile(environment.auditPath, anchor, readLocalHead(environment)),
+      cursor,
+    };
+  });
+  const { verification, cursor } = initial;
   if (!verification.ok) {
     throw new Error(`refusing to flush a corrupt WAL: ${verification.errors[0]}`);
   }
-  const cursor = readCursor(environment.cursorPath);
   if (verification.lastSeq < cursor.lastSeq) {
     throw new Error(`local WAL seq ${verification.lastSeq} is behind the flush cursor seq ${cursor.lastSeq}`);
   }
-  const allEntries = readAuditEntries(environment.auditPath).filter((entry) => entry.seq > cursor.lastSeq);
-  if (allEntries.length === 0) return { sent: 0, lastSeq: cursor.lastSeq, batches: 0 };
+  const initialPending = withAuditLock(environment, () =>
+    readAuditEntries(environment.auditPath).filter((entry) => entry.seq > cursor.lastSeq).length
+  );
+  if (initialPending === 0) return { sent: 0, lastSeq: cursor.lastSeq, batches: 0 };
 
   let sent = 0;
   let batches = 0;
   let lastAcked = cursor.lastSeq;
   for (;;) {
-    const batch = allEntries.filter((entry) => entry.seq > lastAcked).slice(0, 100);
+    // Re-read after every batch so a long-lived worker also drains entries
+    // appended while it was sending an earlier batch.
+    const batch = withAuditLock(environment, () =>
+      readAuditEntries(environment.auditPath).filter((entry) => entry.seq > lastAcked).slice(0, 100)
+    );
     if (batch.length === 0) break;
     const response = await fetch(`${baseUrl.replace(/\/$/, '')}/v1/audit/ingest`, {
       method: 'POST',
@@ -436,7 +485,8 @@ export async function flushAudit(
           `audit ingest conflict at seq ${batch[0].seq}: ${detail || 'same installationId+seq with a different hash'}; manual resolution required`
         );
       }
-      throw new Error(`audit ingest failed with HTTP ${response.status}; ${allEntries.length - sent} entries remain in the WAL (${detail})`);
+      const remaining = readAuditEntries(environment.auditPath).filter((entry) => entry.seq > lastAcked).length;
+      throw new Error(`audit ingest failed with HTTP ${response.status}; ${remaining} entries remain in the WAL (${detail})`);
     }
     const payload = (await response.json()) as { acceptedSeq?: unknown; lastSeq?: unknown; checkpoint?: unknown };
     const acceptedSeq = typeof payload.acceptedSeq === 'number' ? payload.acceptedSeq : typeof payload.lastSeq === 'number' ? payload.lastSeq : null;
@@ -461,8 +511,10 @@ export async function flushAudit(
     ) {
       throw new Error('audit ingest did not return a valid signed checkpoint; no cursor advance');
     }
-    writeAuditAnchor(environment, checkpoint);
-    writeCursor(environment.cursorPath, { lastSeq: acceptedSeq, updatedAt: new Date().toISOString() });
+    withAuditLock(environment, () => {
+      writeAuditAnchor(environment, checkpoint);
+      writeCursor(environment.cursorPath, { lastSeq: acceptedSeq, updatedAt: new Date().toISOString() });
+    });
     sent += batch.filter((entry) => entry.seq <= acceptedSeq).length;
     lastAcked = acceptedSeq;
     batches += 1;
@@ -567,6 +619,15 @@ function readLastRecord(filePath: string): AuditRecord | null {
 
 interface LockHandle {
   path: string;
+}
+
+export function withAuditLock<T>(environment: HookEnvironment, fn: () => T): T {
+  const lock = acquireLock(`${environment.auditPath}.lock`);
+  try {
+    return fn();
+  } finally {
+    releaseLock(lock);
+  }
 }
 
 function acquireLock(lockPath: string): LockHandle {
