@@ -41,7 +41,7 @@ async function getRemoteClient(): Promise<Client> {
   return connecting;
 }
 
-// Servidor stdio: superficie idéntica al /mcp remoto (7 tools).
+// Servidor stdio: superficie idéntica al /mcp remoto (10 tools; 7 requieren key de aprobador).
 const server = new Server({ name: 'reins', version: APP_VERSION }, { capabilities: { tools: {} } });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {

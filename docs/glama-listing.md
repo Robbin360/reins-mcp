@@ -6,6 +6,6 @@ Use this copy in Glama Admin → Listing. Do not delist.
 
 **Title:** Reins — Policy, Approval & Audit Control Plane
 
-**Description:**
+**Description (≈ 600 chars):**
 
-Multi-tenant policy, approval and audit control plane for AI agent actions that route through Reins. Every action sent to Reins is evaluated against your policies and blocked, auto-approved, or held for human approval (in-chat), with an append-only (database-enforced) audit trail per tenant. Enforcement is opt-in: the agent or your integration must call Reins; other MCP servers are not intercepted. No transparent MCP proxy yet. Public dry-run demo available. Early beta — looking for design partners. Not affiliated with reins.sh (pegasi-ai/reins) or Rein Security.
+Policy, approval and audit control plane for AI agent actions sent to Reins. Each action is checked against your tenant's policies and is blocked, auto-approved, or held for a human. Humans decide out of band: allowlisted Telegram users or a separate approver key. The agent's own key can only check, request, and read the audit trail. Approval and policy tools return 403 for it. The audit trail is append-only, enforced by the database. Enforcement is opt-in: other MCP servers are not intercepted, and there is no transparent proxy yet. A public dry-run demo is available. Early beta. Not affiliated with reins.sh or Rein Security.

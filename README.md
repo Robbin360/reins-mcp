@@ -222,14 +222,32 @@ With the demo key you see the decision (pending/rejected/approved) in **dry-run 
 
 Live today: each organization gets its own API key, its own policies, and its own isolated, append-only audit trail. The key **is** the identity (only its SHA-256 hash is stored). Tenants cannot see, approve, or audit each other's actions.
 
-1. Get a tenant key (provisioned for early users — open an issue or contact the maintainer).
-2. Connect with `Authorization: Bearer <your tenant key>` (remote URL or stdio).
-3. Set your own policies with `add_policy`, e.g. block all production reads:
+1. Get your tenant keys (provisioned for early users — open an issue or contact the maintainer): an **agent key** and an **approver key**.
+2. Connect the agent with `Authorization: Bearer <agent key>` (remote URL or stdio). Never put the approver key in the agent's environment.
+3. Set your own policies with `add_policy` **using the approver key**, e.g. block all production reads:
    ```json
    { "name": "Block prod reads", "action_type": "db_read", "environment": "production", "hard_block": true, "priority": 1 }
    ```
-4. Your agent calls `request_action`. High-risk actions return `pending`; you approve or reject **in the chat** with `approve_action` / `reject_action`.
-5. Every decision lands in your org's append-only audit trail (`get_audit_trail`).
+4. Your agent calls `request_action`. High-risk actions return `pending` and wait for a human **out of band**: an allowlisted Telegram user, or your own tooling with the approver key (`approve_action` / `reject_action`). The agent's key gets 403 on those tools.
+5. Every decision lands in your org's append-only audit trail (`get_audit_trail`), attributed to the approver who made it.
+
+### Out-of-band human approval and key roles
+
+Reins only means something if the agent cannot approve itself. So the hosted control plane uses **two kinds of tenant key**, and the human decision happens **outside the agent's channel**.
+
+| Key | Who holds it | Tools it can call |
+|---|---|---|
+| **Agent key** (`reins_live_…`) | the agent's MCP config | `check_policy`, `request_action`, `get_audit_trail` |
+| **Approver key** (`reins_appr_…`) | the human approver's own tooling, never the agent's environment | the three above **plus** `approve_action`, `reject_action`, `list_pending_actions`, `list_policies`, `add_policy`, `update_policy`, `delete_policy` |
+
+- If an agent key calls any of those seven tools, it gets **HTTP 403** (JSON-RPC error `-32003`) before anything runs. All ten tools still appear in `tools/list`, and each of the seven says "Requires an approver key; agent keys receive 403."
+- **Telegram** is the main human path. A `pending` action is sent to the tenant's Telegram chat, but only **allowlisted Telegram user IDs** can press Approve or Reject. Being in the chat is not enough. Those decisions are logged as `actor_role: "human"` with `auth: "telegram_allowlist"`.
+- **Approver key** decisions (REST or MCP) are logged as `actor_role: "approver"`, not `"human"`. A key proves who held the key, not that a person pressed the button.
+- **Policy authorship is recorded.** Every tenant policy stores who created it and who last changed it (`approver`, `admin`, or `seed`). The database refuses a tenant policy with no author. Only those authors can feed a signed policy snapshot, so the Ed25519 signature on `reins.policy.v2` never vouches for a rule the agent wrote. A signature proves the server issued the snapshot. It cannot prove the change was authorized, so authorization is checked before signing.
+- **Upgrading from 0.5.0:** every existing tenant key becomes an **agent** key. Ask for an approver key, or allowlist your Telegram user, before you rely on approvals.
+
+> **History.** Before role-scoped keys, the same tenant key could approve and edit policies, and those calls were logged as `human`. Those audit rows are not rewritten, because the log is append-only. Instead, each one gets an appended `attribution.corrected` event, and `get_audit_trail` shows it as `attribution_status: "unverified"`. See the security advisory.
+
 
 ### What the hosted plane can enforce (for actions routed through it)
 
@@ -239,6 +257,7 @@ Live today: each organization gets its own API key, its own policies, and its ow
 | Data export outside hours | Time-based policies can block `data_export` outside business hours |
 | Unlogged high-impact actions | Decisions are written to an append-only audit log with agent, resource, and reason |
 | Unattributed actions | Requests can carry `agent_id` and optional `actor_identity` (SSO verification on roadmap) |
+| Agent approves itself or rewrites its own policies | Agent keys get 403 on approval and policy tools; approvals come from allowlisted Telegram users or an approver key |
 | Cross-tenant access | Every query is scoped to the key's organization; cross-tenant approve/read is denied |
 | Tampered audit history | Append-only audit log (database-enforced): Postgres triggers reject UPDATE/DELETE/TRUNCATE |
 
@@ -248,13 +267,16 @@ Live today: each organization gets its own API key, its own policies, and its ow
 |---|---|
 | `check_policy` | Dry-run evaluation of an action |
 | `request_action` | Submit an action to the control plane |
-| `approve_action` | Approve a pending action (in-chat) |
-| `reject_action` | Reject a pending action (in-chat) |
-| `add_policy` | Create a policy for your organization |
-| `list_policies` | List global + your organization's policies |
 | `get_audit_trail` | Read your organization's append-only audit entries |
+| `approve_action` | Approve a pending action — approver key only |
+| `reject_action` | Reject a pending action — approver key only |
+| `list_pending_actions` | List actions awaiting a decision — approver key only |
+| `list_policies` | List global + your organization's policies — approver key only |
+| `add_policy` | Create a policy for your organization — approver key only |
+| `update_policy` | Change one of your organization's policies — approver key only |
+| `delete_policy` | Disable one of your organization's policies — approver key only |
 
-Both hosted install options expose these same 7 tools: the stdio server is a thin bridge to the hosted `/mcp` endpoint (it does **not** proxy your other MCP servers).
+Both hosted install options expose these same 10 tools: the stdio server is a thin bridge to the hosted `/mcp` endpoint (it does **not** proxy your other MCP servers). With an agent key, the seven approver tools return 403.
 
 ## Architecture
 
@@ -290,7 +312,8 @@ Only actions explicitly submitted to each path enter it. The local hook is the e
 - **Signed server anchoring** — a verified checkpoint binds the local chain to the acknowledged server head and detects rollback below it.
 - **Non-destructive flush** — the WAL is append-only; the cursor advances only after a valid signed checkpoint.
 - **Contextual hosted policies** — sensitivity, environment, time-of-day, and related fields.
-- **Human-in-the-loop** — in-chat on hosted; Telegram on self-hosted.
+- **Out-of-band human-in-the-loop** — agent keys cannot approve, reject, list the approval queue, or touch policies (403). Humans decide via allowlisted Telegram users or an approver key; decisions are attributed to who made them.
+- **Policy authorship** — every hosted policy records its author; only approver/admin/seed-authored policies are eligible for signed snapshots, so a signature never vouches for an agent-written rule.
 - **Append-only hosted audit** — database triggers reject UPDATE/DELETE/TRUNCATE.
 - **Tenant isolation** — all hosted reads/writes scoped to the key's organization.
 - **Key = identity** — tenant keys stored as SHA-256 hashes, never plaintext.
@@ -337,7 +360,7 @@ The local hook adds a pre-execution gate for Claude Code without a daemon or net
 - [ ] Shadow MCP discovery and inventory
 - [ ] Automated EU AI Act compliance reports
 - [ ] SOC 2 evidence package generator
-- [ ] Slack/Teams approval workflows (in addition to Telegram and in-chat)
+- [ ] Slack/Teams approval workflows (in addition to Telegram and approver keys)
 
 ## License
 
