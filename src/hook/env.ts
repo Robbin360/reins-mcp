@@ -12,6 +12,7 @@ export interface HookEnvironment {
   localHeadPath: string;
   workerLockPath: string;
   auditConflictPath: string;
+  hookFallbackLogPath: string;
   installationIdPath: string;
   protectedStatePaths: string[];
   platform: NodeJS.Platform;
@@ -61,6 +62,9 @@ export function hookEnvironment(
   const workerLockPath = path.join(reinsHome, 'audit', 'flush-worker.lock');
   const auditConflictPath = path.join(reinsHome, 'audit', 'delivery-conflict.json');
   const installationIdPath = path.join(reinsHome, 'installation-id');
+  const hookFallbackLogPath = env.REINS_HOOK_FALLBACK_LOG
+    ? path.resolve(env.REINS_HOOK_FALLBACK_LOG)
+    : path.join(homeDir, '.remand', 'hook-fallback.log');
   const strict =
     env.REINS_ENV === 'production' ||
     env.REINS_ENV === 'sensitive' ||
@@ -84,6 +88,7 @@ export function hookEnvironment(
     localHeadPath,
     workerLockPath,
     auditConflictPath,
+    hookFallbackLogPath,
     installationIdPath,
     protectedStatePaths: [
       reinsHome,

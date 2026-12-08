@@ -115,6 +115,12 @@ Flush is **never destructive**. With `REINS_API_URL` configured, the default is 
 
 The ingest response must include a checkpoint with `schema=reins.audit-checkpoint.v1`, `installationId`, `seq`, `hash`, `issuedAt`, `keyId`, and an Ed25519 `signature`. It must match the acknowledged local record. Only then are the signed anchor and cursor written. Invalid signatures, hash mismatches, and partial failures leave the WAL and cursor unchanged; retries resume from the acknowledged sequence.
 
+## What we still cannot fix
+
+- **`disableAllHooks: true` is a model limit, not a hook bug.** If the client disables the PreToolUse hook, Claude Code never invokes `reins-hook`. The hook cannot exit, audit, or enforce because it is not asked to run. We cannot detect this from inside the same hook. The real mitigation is server-side: require a signed heartbeat/attestation or route agent traffic through a controlled proxy. Until then, this belongs in the threat model, not in a local retry loop.
+- **A missing or deleted hook binary is also outside the hook.** If `npx` did not install the package, the binary was removed, or the configured command path is wrong, the OS reports a command-not-found style failure. The hook cannot append to the WAL from a process that never starts. Install checks and client config must be verified by the operator; server-side attestation/heartbeat is the control that closes this gap.
+- **A child process that dies before writing output is not recoverable by the hook itself.** The hook controls its own decision output and its exit code, but it cannot resurrect a killed parent/client process. The current fail-closed contract covers every failure the hook process can observe: it exits `2` for malformed payloads, evaluation failures, unwritable WAL, deadline exceeded, and blocking delivery failures.
+
 ## Offline behavior and operational limits
 
 Measured on Windows 11, Node v22.23.5, end-to-end process latency with **n=100 per mode**. Async timing is hook EXIT, not worker completion:

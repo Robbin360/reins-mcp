@@ -17,7 +17,7 @@ export class NonRetryableAuditError extends Error {
   }
 }
 
-export type AuditEvent = 'decision' | 'tool.completed' | 'delivery';
+export type AuditEvent = 'decision' | 'tool.completed' | 'delivery' | 'hook.failed';
 
 export interface AuditCheckpoint {
   schema: 'reins.audit-checkpoint.v1';
@@ -53,6 +53,9 @@ export interface AuditInput {
   outcome?: 'success' | 'failure' | 'unknown';
   outcomeDetail?: string;
   preActionDigest?: string;
+  timestamp?: string;
+  agent_pid?: number;
+  failureContext?: Record<string, unknown>;
 }
 
 export interface AuditRecord extends AuditInput {
@@ -544,6 +547,101 @@ function writeCursor(filePath: string, cursor: FlushCursor): void {
   fs.renameSync(temporary, filePath);
   const acl = hardenWindowsAcl([filePath]);
   if (!acl.ok) throw new Error(`could not harden flush cursor ACL: ${acl.errors.join('; ')}`);
+}
+
+export const HOOK_FAILURE_FALLBACK_SCHEMA = 'reins.hook-fallback.v1';
+const HOOK_FALLBACK_MAX_BYTES = 1024 * 1024;
+
+/**
+ * Record a hook execution failure. The durable record goes to the WAL; if the
+ * WAL cannot be written, the same event is preserved in ~/.remand/hook-fallback.log
+ * with rotation and mirrored to stderr. Returns where the record was stored.
+ */
+export function recordHookFailure(
+  environment: HookEnvironment,
+  reason: string,
+  context: { ruleId?: string; failureContext?: Record<string, unknown> } = {}
+): 'wal' | 'fallback' {
+  const timestamp = new Date().toISOString();
+  try {
+    appendAudit(
+      {
+        event: 'hook.failed',
+        tool: 'reins-hook',
+        agent: 'reins-hook',
+        cwd: environment.cwd,
+        actionDigest: 'sha256:hook-failure',
+        actionPreview: '',
+        decision: 'DENY',
+        effect: 'deny',
+        emittedEffect: 'deny',
+        ruleId: context.ruleId ?? 'hook.failed',
+        reason,
+        latencyMs: 0,
+        timestamp,
+        agent_pid: process.pid,
+        failureContext: context.failureContext ?? {},
+      },
+      environment
+    );
+    return 'wal';
+  } catch (error) {
+    const walError = error instanceof Error ? error.message : String(error);
+    writeHookFailureFallback(
+      environment,
+      reason,
+      context,
+      `WAL append failed: ${walError}`
+    );
+    return 'fallback';
+  }
+}
+
+function writeHookFailureFallback(
+  environment: HookEnvironment,
+  reason: string,
+  context: { ruleId?: string; failureContext?: Record<string, unknown> },
+  deliveryError: string
+): void {
+  const line = `${JSON.stringify({
+    schema: HOOK_FAILURE_FALLBACK_SCHEMA,
+    event: 'hook.failed',
+    reason,
+    ruleId: context.ruleId ?? 'hook.failed',
+    timestamp: new Date().toISOString(),
+    agent_pid: process.pid,
+    host: os.hostname(),
+    cwd: environment.cwd,
+    failureContext: context.failureContext ?? {},
+    deliveryError,
+  })}\n`;
+
+  try {
+    rotateFallbackLog(environment.hookFallbackLogPath);
+    fs.mkdirSync(path.dirname(environment.hookFallbackLogPath), { recursive: true, mode: 0o700 });
+    const fd = fs.openSync(environment.hookFallbackLogPath, 'a', 0o600);
+    try {
+      fs.writeSync(fd, line, null, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try { fs.chmodSync(environment.hookFallbackLogPath, 0o600); } catch {}
+  } catch (error) {
+    // Last resort when both the WAL and the fallback sink are unavailable.
+    console.error(`reins-hook fallback write failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`${line.trimEnd()}`);
+  }
+}
+
+function rotateFallbackLog(filePath: string): void {
+  if (!fs.existsSync(filePath)) return;
+  if (fs.statSync(filePath).size < HOOK_FALLBACK_MAX_BYTES) return;
+  const first = `${filePath}.1`;
+  const second = `${filePath}.2`;
+  if (fs.existsSync(second)) fs.rmSync(second, { force: true });
+  if (fs.existsSync(first)) fs.renameSync(first, second);
+  fs.renameSync(filePath, first);
 }
 
 export function getInstallationId(environment: HookEnvironment): string {

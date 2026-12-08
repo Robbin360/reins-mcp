@@ -12,6 +12,7 @@ import {
   appendAudit,
   findDecisionByToolUseId,
   flushAudit,
+  recordHookFailure,
   readAuditAnchor,
   readAuditEntries,
   readLocalHead,
@@ -110,9 +111,19 @@ async function runPre(): Promise<void> {
         `evaluation took ${Math.round(elapsed)} ms, above the ${environment.deadlineMs} ms deadline`,
         decision.policyVersion
       );
+      const recorded = recordHookFailure(environment, decision.reason, {
+        ruleId: 'hook.deadline-exceeded',
+        failureContext: { phase: 'deadline', latencyMs: Math.round(elapsed), deadlineMs: environment.deadlineMs },
+      });
+      if (recorded === 'wal' && environment.asyncFlush) startAsyncFlush(environment);
     }
   } catch (error) {
     decision = tinyDecision('deny', 'hook.internal-error', message(error));
+    const recorded = recordHookFailure(environment, `hook execution failed: ${message(error)}`, {
+      ruleId: 'hook.internal-error',
+      failureContext: { phase: 'evaluation' },
+    });
+    if (recorded === 'wal' && environment.asyncFlush) startAsyncFlush(environment);
   }
 
   if (environment.strict && decision.effect !== 'deny') {
@@ -144,6 +155,11 @@ async function runPre(): Promise<void> {
       decision.policyVersion
     );
     emission = { ...planDecision(decision, environment.client), engineEffect };
+    const recorded = recordHookFailure(environment, `decision audit append failed: ${message(error)}`, {
+      ruleId: auditRule,
+      failureContext: { phase: 'decision-audit' },
+    });
+    if (recorded === 'wal' && environment.asyncFlush) startAsyncFlush(environment);
   }
 
   if (environment.asyncFlush) startAsyncFlush(environment);
@@ -162,6 +178,11 @@ async function runPre(): Promise<void> {
         decision.policyVersion
       );
       emission = { ...planDecision(decision, environment.client), engineEffect };
+      const recorded = recordHookFailure(environment, `eager signed audit checkpoint failed: ${message(error)}`, {
+        ruleId: 'audit.eager-flush-failed',
+        failureContext: { phase: 'eager-flush', deliveryError: message(error) },
+      });
+      if (recorded === 'wal' && environment.asyncFlush) startAsyncFlush(environment);
       try {
         appendAudit(deliveryAuditInput(emission, envelope, payload, environment, started), environment);
       } catch {
@@ -172,6 +193,11 @@ async function runPre(): Promise<void> {
 
   emission = deliverDecision(emission);
   if (emission.deliveryError) {
+    const recorded = recordHookFailure(environment, `decision delivery failed: ${emission.deliveryError}`, {
+      ruleId: 'hook.delivery-failed',
+      failureContext: { phase: 'delivery', deliveryError: emission.deliveryError },
+    });
+    if (recorded === 'wal' && environment.asyncFlush) startAsyncFlush(environment);
     try {
       appendAudit(deliveryAuditInput(emission, envelope, payload, environment, started), environment);
     } catch {
@@ -298,6 +324,10 @@ async function runPost(): Promise<void> {
     process.exit(0);
   } catch (error) {
     writeStderr(`reins-hook post failed (fail-closed): ${message(error)}\n`);
+    recordHookFailure(environment, `post hook execution failed: ${message(error)}`, {
+      ruleId: 'hook.post-failed',
+      failureContext: { phase: 'post' },
+    });
     process.exit(2);
   }
 }
@@ -559,5 +589,13 @@ function round(value: number): number {
 
 main().catch((error) => {
   emitInternalDeny(message(error));
+  try {
+    recordHookFailure(hookEnvironment(), `hook process failed: ${message(error)}`, {
+      ruleId: 'hook.process-failed',
+      failureContext: { phase: 'process' },
+    });
+  } catch {
+    // The fail-closed exit is already emitted; audit is best-effort here.
+  }
   process.exit(2);
 });
