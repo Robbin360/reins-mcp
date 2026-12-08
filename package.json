@@ -17,7 +17,7 @@
     "sync:policy-engine": "node scripts/sync-policy-engine.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "dotenv": "^16.4.5",
     "zod": "^4.6.7"
   },
@@ -28,9 +28,9 @@
   },
   "overrides": {
     "cross-spawn": "7.1.1",
-    "body-parser": ">=2.4.0",
-    "@hono/node-server": ">=2.1.6",
-    "hono": ">=4.13.16",
-    "fast-uri": ">=3.1.9"
+    "body-parser": "^2.4.0",
+    "@hono/node-server": "^2.1.6",
+    "hono": "^4.13.16",
+    "fast-uri": "^3.1.9"
   }
 }
