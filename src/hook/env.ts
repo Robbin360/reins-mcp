@@ -37,6 +37,8 @@ export interface HookEnvironment {
   cwd: string;
 }
 
+export const REINS_HOME_DIR_NAME = '.remand';
+
 export function hookEnvironment(
   env: NodeJS.ProcessEnv = process.env,
   argv: string[] = process.argv
@@ -49,7 +51,7 @@ export function hookEnvironment(
       : env.HOME || env.USERPROFILE || os.homedir();
   const reinsHome = env.REINS_HOME
     ? path.resolve(env.REINS_HOME)
-    : path.join(homeDir, '.reins');
+    : path.join(homeDir, REINS_HOME_DIR_NAME);
   const policyPath = env.REINS_POLICY_PATH
     ? path.resolve(env.REINS_POLICY_PATH)
     : path.join(reinsHome, 'policies.json');
@@ -68,7 +70,7 @@ export function hookEnvironment(
   const installationTokenPath = path.join(reinsHome, 'installation-token');
   const hookFallbackLogPath = env.REINS_HOOK_FALLBACK_LOG
     ? path.resolve(env.REINS_HOOK_FALLBACK_LOG)
-    : path.join(homeDir, '.remand', 'hook-fallback.log');
+    : path.join(reinsHome, 'hook-fallback.log');
   const strict =
     env.REINS_ENV === 'production' ||
     env.REINS_ENV === 'sensitive' ||

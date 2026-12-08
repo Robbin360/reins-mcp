@@ -585,7 +585,7 @@ Usage:
   reins-hook version
 
 Environment:
-  REINS_HOME                   Override ~/.reins
+  REINS_HOME                   Override ~/.remand
   REINS_POLICY_PATH            Override the policy snapshot path
   REINS_AUDIT_PATH             Override the WAL path
   REINS_ENV=production         Fail closed on an invalid/missing policy

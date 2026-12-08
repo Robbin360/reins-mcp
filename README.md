@@ -14,7 +14,7 @@ The local hook is real enforcement for the tool calls Claude Code sends through 
 ## Limitations (read this first)
 
 - **The local hook covers Claude Code `PreToolUse`/`PostToolUse` only.** Other agents and editors need their own adapter. There is still no transparent proxy for arbitrary MCP servers.
-- **Local v1 snapshots are unsigned and are accepted only outside production.** Production requires `reins.policy.v2` with an Ed25519 signature from a public key pinned in the package. The signing private key is not shipped and does not live under `~/.reins`.
+- **Local v1 snapshots are unsigned and are accepted only outside production.** Production requires `reins.policy.v2` with an Ed25519 signature from a public key pinned in the package. The signing private key is not shipped and does not live under `~/.remand`.
 - **WAL anchoring covers the last checkpoint received from the server.** A signed anchor detects truncation, deletion, rollback, and rewriting at or below that checkpoint. Entries newer than the last acknowledged server head are protected by the local high-water mark, but are not yet anchored remotely.
 - **Asynchronous delivery is not remote durability.** With an API configured, flush runs in the background with retry/backoff. A local ALLOW means the decision and its WAL write completed; it does not mean the server already acknowledged the entry. Compliance/eager mode is available when acknowledgement must gate the action.
 - **Same-user execution is a residual boundary, not absolute containment.** The agent and hook normally share an OS identity. Guards resolve real paths and protect Reins state, and strict mode uses an allowlist, but obfuscated code, runtime-computed paths, or a user who can modify the package/trust root can still bypass policy. Strong containment requires a separate OS identity or broker.
@@ -58,7 +58,7 @@ The installer merges into an existing `settings.json`, preserves unrelated hooks
 
 ### Local policy
 
-The snapshot lives at `~/.reins/policies.json` (override with `REINS_POLICY_PATH`). `policy init` creates a local `reins.policy.v1` snapshot for non-strict use.
+The snapshot lives at `~/.remand/policies.json` (override with `REINS_POLICY_PATH`). `policy init` creates a local `reins.policy.v1` snapshot for non-strict use.
 
 ```bash
 reins-hook policy init [--force] [--protected <dir>]...
@@ -72,7 +72,7 @@ Production requires `reins.policy.v2` with:
 - `policyId`, `tenantId`, `sequence`, `issuedAt`, `notBefore`, `expiresAt`, and `keyId`;
 - an Ed25519 signature over canonical JSON, verified against the public trust root pinned in the package;
 - a positive TTL no longer than 24 hours, rejection of future timestamps beyond five minutes of clock skew, and rejection of expired snapshots;
-- monotonic sequence state in `~/.reins/policy-state.json`. Lower sequences, same-sequence content changes, and unauthorized key/policy rotation are rejected as rollback. Production also requires a valid signed audit checkpoint before the first ALLOW or ASK (`audit.anchor-required` otherwise).
+- monotonic sequence state in `~/.remand/policy-state.json`. Lower sequences, same-sequence content changes, and unauthorized key/policy rotation are rejected as rollback. Production also requires a valid signed audit checkpoint before the first ALLOW or ASK (`audit.anchor-required` otherwise).
 
 Missing, unsigned, expired, future, rolled-back, unknown-key, or badly signed policy denies in production. Recomputing SHA-256 does not help because the signature covers the policy body independently of the hash.
 
@@ -84,13 +84,13 @@ Strict mode (`REINS_ENV=production`, `REINS_ENV=sensitive`, `REINS_REQUIRE_POLIC
 
 ### Audit WAL
 
-Every decision and every `PostToolUse` observation is appended to `~/.reins/audit/wal.jsonl`:
+Every decision and every `PostToolUse` observation is appended to `~/.remand/audit/wal.jsonl`:
 
 - monotonically increasing `seq`;
 - `prevHash` + `hash` (`sha256:...`) over the canonical record, chaining each entry to the previous one;
 - installation id, host, pid, timestamp, action digest, redacted preview, rule, reason, policy hash, and latency;
 - `engineEffect` versus `emittedEffect`, delivery failures, aggregated `finalEffect` in `audit tail`, and structured `PostToolUse` outcome (`success`, `failure`, or `unknown`);
-- `~/.reins/audit/local-head.json`, an O(1) high-water mark updated atomically after the WAL `fsync`;
+- `~/.remand/audit/local-head.json`, an O(1) high-water mark updated atomically after the WAL `fsync`;
 - bounded backlog: `REINS_AUDIT_MAX_ENTRIES` (default 50,000) and `REINS_AUDIT_MAX_BYTES` (default 64 MiB), with explicit `audit.buffer-full` and no deletion of unacknowledged entries;
 - append-only writes with `fsync` and an inter-process lock. Full-chain verification happens in `audit verify` and flush, not on every append.
 
@@ -175,7 +175,7 @@ The 19-case matrix mixes destructive cases (`DENY`), benign controls (`ALLOW`), 
 
 | Variable | Purpose |
 |---|---|
-| `REINS_HOME` | Override `~/.reins` |
+| `REINS_HOME` | Override `~/.remand` |
 | `REINS_POLICY_PATH` | Override the policy snapshot path |
 | `REINS_AUDIT_PATH` | Override the WAL path |
 | `REINS_ENV=production\|sensitive` | Fail closed on an invalid/missing snapshot |
@@ -297,7 +297,7 @@ Claude Code ──PreToolUse──▶ reins-hook ──▶ @reins/policy-engine
                                   │              ├─ deny-overrides rules
                                   │              └─ built-in guards
                                   ▼
-                         hash-chained WAL (~/.reins/audit/wal.jsonl)
+                         hash-chained WAL (~/.remand/audit/wal.jsonl)
                                   │
                                   └─ reins-hook flush ──▶ hosted audit ingest (optional)
 

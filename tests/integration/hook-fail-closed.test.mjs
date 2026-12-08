@@ -14,7 +14,7 @@ function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'reins-hook-fail-closed-'));
   const home = path.join(root, 'home');
   const project = path.join(root, 'project');
-  const reinsHome = path.join(home, '.reins');
+  const reinsHome = path.join(home, '.remand');
   const policyPath = path.join(reinsHome, 'policies.json');
   const policyStatePath = path.join(reinsHome, 'policy-state.json');
   const auditPath = path.join(reinsHome, 'audit', 'wal.jsonl');
