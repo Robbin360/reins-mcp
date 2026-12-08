@@ -477,6 +477,7 @@ export async function flushAudit(
       headers: {
         'content-type': 'application/json',
         ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+        ...(environment.installationToken ? { 'x-reins-installation-token': environment.installationToken } : {}),
       },
       body: JSON.stringify({ entries: batch }),
       signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),

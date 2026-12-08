@@ -12,6 +12,7 @@ import {
   appendAudit,
   findDecisionByToolUseId,
   flushAudit,
+  getInstallationId,
   recordHookFailure,
   readAuditAnchor,
   readAuditEntries,
@@ -49,7 +50,7 @@ async function main(): Promise<void> {
       await runFlush(args.slice(1));
       return;
     case 'install':
-      runInstall(args.slice(1));
+      await runInstall(args.slice(1));
       return;
     case 'uninstall':
       runUninstall(args.slice(1));
@@ -472,7 +473,7 @@ async function runFlush(args: string[]): Promise<void> {
   }
 }
 
-function runInstall(args: string[]): void {
+async function runInstall(args: string[]): Promise<void> {
   try {
     const settingsPath = flagValue(args, '--settings');
     const scope = args.includes('--global') || args.includes('--user') ? 'user' : 'project';
@@ -496,6 +497,7 @@ function runInstall(args: string[]): void {
     }
     const environment = hookEnvironment();
     prepareAuditLayout(environment);
+    await registerInstallationToken(environment);
     const acl = hardenWindowsAcl(
       [result.settingsPath, ...environment.protectedStatePaths].filter((candidate) => fs.existsSync(candidate))
     );
@@ -510,6 +512,47 @@ function runInstall(args: string[]): void {
     writeStderr(`reins-hook install failed: ${message(error)}\n`);
     process.exit(2);
   }
+}
+
+async function registerInstallationToken(environment: ReturnType<typeof hookEnvironment>): Promise<void> {
+  const registrationKey = process.env.REINS_HOOK_REGISTRATION_KEY;
+  if (!environment.apiUrl) {
+    writeStdout('Installation token: skipped (REINS_API_URL is not configured)\n');
+    return;
+  }
+  if (!registrationKey) {
+    writeStderr('Installation token: skipped; set REINS_HOOK_REGISTRATION_KEY with an approver/admin key to obtain one\n');
+    return;
+  }
+
+  const installationId = getInstallationId(environment);
+  const response = await fetch(`${environment.apiUrl.replace(/\/$/, '')}/v1/hook-installations`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${registrationKey}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ installationId, label: 'local reins-hook installation' }),
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    throw new Error(`hook installation registration failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+  }
+
+  const payload = (await response.json()) as { installationToken?: string };
+  if (typeof payload.installationToken !== 'string' || payload.installationToken.length === 0) {
+    throw new Error('hook installation registration did not return an installation token');
+  }
+
+  const tokenPath = environment.installationTokenPath;
+  const temporary = `${tokenPath}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, `${payload.installationToken}\n`, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(temporary, tokenPath);
+  const acl = hardenWindowsAcl([tokenPath]);
+  if (!acl.ok) throw new Error(`could not harden installation token ACL: ${acl.errors.join('; ')}`);
+  environment.installationToken = payload.installationToken;
+  writeStdout('Registered hook installation token\n');
 }
 
 function runUninstall(args: string[]): void {

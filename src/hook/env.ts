@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -13,6 +14,8 @@ export interface HookEnvironment {
   workerLockPath: string;
   auditConflictPath: string;
   hookFallbackLogPath: string;
+  installationTokenPath: string;
+  installationToken?: string;
   installationIdPath: string;
   protectedStatePaths: string[];
   platform: NodeJS.Platform;
@@ -62,6 +65,7 @@ export function hookEnvironment(
   const workerLockPath = path.join(reinsHome, 'audit', 'flush-worker.lock');
   const auditConflictPath = path.join(reinsHome, 'audit', 'delivery-conflict.json');
   const installationIdPath = path.join(reinsHome, 'installation-id');
+  const installationTokenPath = path.join(reinsHome, 'installation-token');
   const hookFallbackLogPath = env.REINS_HOOK_FALLBACK_LOG
     ? path.resolve(env.REINS_HOOK_FALLBACK_LOG)
     : path.join(homeDir, '.remand', 'hook-fallback.log');
@@ -89,6 +93,8 @@ export function hookEnvironment(
     workerLockPath,
     auditConflictPath,
     hookFallbackLogPath,
+    installationTokenPath,
+    installationToken: env.REINS_INSTALLATION_TOKEN ?? readTrimmedFile(installationTokenPath),
     installationIdPath,
     protectedStatePaths: [
       reinsHome,
@@ -100,6 +106,7 @@ export function hookEnvironment(
       localHeadPath,
       workerLockPath,
       auditConflictPath,
+      installationTokenPath,
       installationIdPath,
     ],
     platform: process.platform,
@@ -132,6 +139,15 @@ function parseNonNegativeInt(value: string | undefined, fallback: number): numbe
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function readTrimmedFile(filePath: string): string | undefined {
+  try {
+    const value = fs.readFileSync(filePath, 'utf8').trim();
+    return value.length > 0 ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Synchronous sleep; used only by the fault-injection harness. */
