@@ -1,6 +1,6 @@
 {
   "name": "@reins/mcp",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "type": "module",
   "bin": {
     "reins-mcp": "build/index.js",
