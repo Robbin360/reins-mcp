@@ -56,6 +56,23 @@ test('install and hook state live under ~/.remand', async (t) => {
   assert.ok(fs.existsSync(path.join(f.reinsHome, 'audit', 'wal.jsonl')), 'WAL must live under ~/.remand');
 });
 
+test('legacy ~/.reins state is migrated to ~/.remand, not deleted', async (t) => {
+  const f = fixture(t);
+  const legacyHome = path.join(f.home, '.reins');
+  fs.mkdirSync(path.join(legacyHome, 'audit'), { recursive: true });
+  const walLine = '{"schema":"reins.audit.v1","legacy":"state"}\n';
+  fs.writeFileSync(path.join(legacyHome, 'audit', 'wal.jsonl'), walLine);
+  fs.writeFileSync(path.join(legacyHome, 'installation-token'), 'legacy-token-placeholder\n');
+
+  const result = await run(f, ['policy', 'path']);
+  assert.equal(result.exit, 0, result.stderr);
+  assert.match(result.stderr, /migrated state from ~\/\.reins to ~\/\.remand/);
+
+  assert.ok(fs.existsSync(path.join(f.reinsHome, 'audit', 'wal.jsonl')));
+  assert.equal(fs.readFileSync(path.join(f.reinsHome, 'audit', 'wal.jsonl'), 'utf8'), walLine);
+  assert.equal(fs.existsSync(legacyHome), false, 'legacy directory must be moved, not copied and left behind');
+});
+
 test('WAL lock under ~/.remand writes fallback to ~/.remand', async (t) => {
   const f = fixture(t);
   assert.equal((await run(f, ['install', '--settings', path.join(f.root, 'settings.json')])).exit, 0);

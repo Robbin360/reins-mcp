@@ -38,6 +38,30 @@ export interface HookEnvironment {
 }
 
 export const REINS_HOME_DIR_NAME = '.remand';
+export const LEGACY_REINS_HOME_DIR_NAME = '.reins';
+
+/**
+ * One-time migration from the legacy ~/.reins state directory to ~/.remand.
+ * Rename, not delete: the old directory disappears on success only because it
+ * became the canonical ~/.remand directory. If both exist, ~/.remand wins and
+ * the operator gets an explicit duplicate-state warning.
+ */
+export function migrateLegacyReinsHome(homeDir: string): void {
+  const canonical = path.join(homeDir, REINS_HOME_DIR_NAME);
+  const legacy = path.join(homeDir, LEGACY_REINS_HOME_DIR_NAME);
+  if (!fs.existsSync(legacy)) return;
+  if (fs.existsSync(canonical)) {
+    console.error('duplicate state: found ~/.reins and ~/.remand; using ~/.remand as canonical and leaving ~/.reins untouched');
+    return;
+  }
+  try {
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.renameSync(legacy, canonical);
+    console.error('migrated state from ~/.reins to ~/.remand');
+  } catch (error) {
+    console.error(`could not migrate state from ~/.reins to ~/.remand: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 export function hookEnvironment(
   env: NodeJS.ProcessEnv = process.env,
@@ -49,6 +73,7 @@ export function hookEnvironment(
     process.platform === 'win32'
       ? env.USERPROFILE || env.HOME || os.homedir()
       : env.HOME || env.USERPROFILE || os.homedir();
+  if (!env.REINS_HOME) migrateLegacyReinsHome(homeDir);
   const reinsHome = env.REINS_HOME
     ? path.resolve(env.REINS_HOME)
     : path.join(homeDir, REINS_HOME_DIR_NAME);
