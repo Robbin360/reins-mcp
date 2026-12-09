@@ -41,25 +41,27 @@ export const REINS_HOME_DIR_NAME = '.remand';
 export const LEGACY_REINS_HOME_DIR_NAME = '.reins';
 
 /**
- * One-time migration from the legacy ~/.reins state directory to ~/.remand.
- * Rename, not delete: the old directory disappears on success only because it
- * became the canonical ~/.remand directory. If both exist, ~/.remand wins and
- * the operator gets an explicit duplicate-state warning.
+ * Resolve the canonical local state directory. If the legacy ~/.reins directory
+ * needs a one-time rename and that rename fails, keep using ~/.reins and warn:
+ * never fork a half-created ~/.remand directory.
  */
-export function migrateLegacyReinsHome(homeDir: string): void {
+export function resolveReinsHome(homeDir: string): string {
   const canonical = path.join(homeDir, REINS_HOME_DIR_NAME);
   const legacy = path.join(homeDir, LEGACY_REINS_HOME_DIR_NAME);
-  if (!fs.existsSync(legacy)) return;
+  if (!fs.existsSync(legacy)) return canonical;
   if (fs.existsSync(canonical)) {
     console.error('duplicate state: found ~/.reins and ~/.remand; using ~/.remand as canonical and leaving ~/.reins untouched');
-    return;
+    return canonical;
   }
   try {
     fs.mkdirSync(homeDir, { recursive: true });
     fs.renameSync(legacy, canonical);
     console.error('migrated state from ~/.reins to ~/.remand');
+    return canonical;
   } catch (error) {
-    console.error(`could not migrate state from ~/.reins to ~/.remand: ${error instanceof Error ? error.message : String(error)}`);
+    console.error('migration failed, using ~/.reins; retry on next run');
+    console.error(`migration error: ${error instanceof Error ? error.message : String(error)}`);
+    return legacy;
   }
 }
 
@@ -73,10 +75,9 @@ export function hookEnvironment(
     process.platform === 'win32'
       ? env.USERPROFILE || env.HOME || os.homedir()
       : env.HOME || env.USERPROFILE || os.homedir();
-  if (!env.REINS_HOME) migrateLegacyReinsHome(homeDir);
   const reinsHome = env.REINS_HOME
     ? path.resolve(env.REINS_HOME)
-    : path.join(homeDir, REINS_HOME_DIR_NAME);
+    : resolveReinsHome(homeDir);
   const policyPath = env.REINS_POLICY_PATH
     ? path.resolve(env.REINS_POLICY_PATH)
     : path.join(reinsHome, 'policies.json');
